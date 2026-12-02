@@ -126,7 +126,13 @@ ipfw add 100 divert 990 tcp from any to any 80,443 out not diverted not sockarg
 
 This rule intercepts all outbound TCP on ports 80 and 443, passes packets to dvtws2 on port 990, dvtws2 applies the Lua DPI bypass strategy, and re-injects the modified packets.
 
-> **Do NOT add NAT/port forward rules** for zapret2 — the divert approach operates at a lower level and does not require NAT.
+> **Do NOT add NAT/port forward rules** for the divert service — that path does not require NAT.
+
+### Steer
+
+Services → Zapret2 → Steer resolves the selected host lists and adds one floating pass rule that sends those addresses to a gateway you already have. Turning Steer off removes that rule and its alias.
+
+**Bring up WARP** needs the WireGuard package from System → Package Manager. It registers one free Cloudflare WARP device with the unofficial `wgcf` tool and creates a tunnel, an interface, the gateway `ZAPRET2_WARP`, and outbound NAT when NAT is hybrid or manual. If that tunnel replaces the default route, the package removes it. Uninstall removes the tunnel and the saved WARP account.
 
 ### pfSense 2.6.0+ — pfil hooks
 

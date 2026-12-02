@@ -111,9 +111,12 @@ else
     log "  [INFO] IPFW rule 101 (UDP 443 QUIC) not active"
 fi
 
-# Rule 102 — UDP 50000-65535 divert (Discord voice/video)
+# Rule 102 — UDP 50000-65535 divert (Discord voice/video).
+# Flowseal profiles never add 102: rule 101 already diverts UDP 443-65535.
 if ipfw_has_rule 102; then
     log "  [INFO] IPFW rule 102 (UDP 50000-65535 Discord voice/video) active"
+elif ipfw list 2>/dev/null | grep -E '^0*101[[:space:]].* 443-65535' >/dev/null; then
+    log "  [INFO] IPFW rule 102 (UDP 50000-65535 Discord voice/video) not active; rule 101 already diverts that range"
 else
     log "  [INFO] IPFW rule 102 (UDP 50000-65535 Discord voice/video) not active"
 fi

@@ -1,0 +1,1 @@
+# Extra names, one per line. example.com also covers its subdomains.

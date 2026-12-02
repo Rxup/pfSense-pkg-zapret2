@@ -17,6 +17,7 @@ On FreeBSD/pfSense, zapret2 uses `dvtws2` — a divert-socket based engine (not 
 - **YouTube DPI bypass** — hostlist filter for YouTube and Google Video domains (youtube.com, googlevideo.com, ytimg.com, etc.); optional UDP 443 divert for QUIC/HTTP3
 - **Discord DPI bypass** — hostlist filter for Discord domains; optional UDP divert for voice/video (UDP 443 + 50000–65535)
 - **Alias include mode** — restrict processing to specific IP/CIDR firewall alias (ipfw table 1)
+- **Steer** — resolve selected host lists and send those addresses through an existing gateway, with a button that registers a free Cloudflare WARP device as a WireGuard tunnel
 - Shows service status, active IPFW rules, hostlist state, live dvtws2 arguments, and recent log entries
 - Built-in **Health Check** (process, PID file, kernel modules, IPFW rules, hostlists)
 - Built-in **Profile Tester** — tests each profile via HTTP/TLS or DPI checks and recommends the best one
@@ -24,8 +25,8 @@ On FreeBSD/pfSense, zapret2 uses `dvtws2` — a divert-socket based engine (not 
 ## What It Does NOT Do
 
 - Does **not** guarantee bypass effectiveness — results depend on your ISP's DPI system
-- Does **not** modify pfSense firewall/NAT rules — uses IPFW divert which is separate from pf
-- Does **not** modify any existing pfSense configuration outside its own config section
+- Does **not** change the default route. Steer adds one floating firewall rule and one URL table alias while it is enabled, and removes both when it is turned off or the package is removed. The WARP button also adds a WireGuard tunnel, an interface, a gateway, and an outbound NAT rule when NAT is hybrid or manual
+- Does **not** modify unrelated pfSense settings. The objects above are marked `Zapret2 steer` or `Zapret2 WARP` and are the only ones the package writes outside its own config section
 - Does **not** reboot the system automatically
 
 ## Supported pfSense Versions

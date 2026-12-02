@@ -17,11 +17,39 @@ define('ZAPRET2_LUA_DIR',      '/usr/local/etc/zapret2');
 define('ZAPRET2_CONF_DIR',     '/usr/local/etc/zapret2');
 define('ZAPRET2_PROFILES_CONF','/usr/local/etc/zapret2/profiles.conf');
 define('ZAPRET2_LOG_FILE',     '/var/log/zapret2.log');
+define('ZAPRET2_STEER_LOG',    '/var/log/zapret2-steer.log');
 define('ZAPRET2_PID_FILE',     '/var/run/zapret2.pid');
 define('ZAPRET2_DIVERT_PORT',    990);
 define('ZAPRET2_TAG',            'pfSense-pkg-zapret2');
 define('ZAPRET2_DISCORD_HOSTLIST', '/usr/local/etc/zapret2/discord-hostlist.txt');
 define('ZAPRET2_YOUTUBE_HOSTLIST', '/usr/local/etc/zapret2/youtube-hostlist.txt');
+define('ZAPRET2_BLOB_DIR',         '/usr/local/etc/zapret2/blobs');
+define('ZAPRET2_LIST_DIR',         '/usr/local/etc/zapret2/lists');
+define('ZAPRET2_LIST_STOCK',       '/usr/local/share/zapret2/lists');
+define('ZAPRET2_LIST_KEEP',        '/usr/local/etc/zapret2/lists/list-exclude.keep');
+define('ZAPRET2_LIST_STAMP',       '/usr/local/etc/zapret2/state/list-exclude.stamp');
+define('ZAPRET2_LIST_EXCLUDE_URL', 'https://raw.githubusercontent.com/StressOzz/Zapret-Manager/main/zapret-hosts-user-exclude.txt');
+define('ZAPRET2_LIST_MAX',         5000);
+define('ZAPRET2_STEER_ALIAS',      'zapret2_steer');
+define('ZAPRET2_STEER_PLACEHOLDER', '192.0.2.1');
+define('ZAPRET2_STEER_RULE',       'Zapret2 steer');
+define('ZAPRET2_STEER_TABLE',      '/var/db/aliastables/zapret2_steer.txt');
+define('ZAPRET2_STEER_STATUS',     '/usr/local/etc/zapret2/state/steer-status.json');
+define('ZAPRET2_STEER_CRON',       '/usr/local/bin/php /usr/local/pkg/zapret2/includes/zapret2.inc steer-refresh');
+define('ZAPRET2_STEER_LISTS',      ['user', 'google', 'video', 'discord']);
+define('ZAPRET2_STEER_DOMAINS',    2000);
+define('ZAPRET2_STEER_ADDRS',      10000);
+define('ZAPRET2_WARP_DESCR',       'Zapret2 WARP');
+define('ZAPRET2_WARP_GW',          'ZAPRET2_WARP');
+define('ZAPRET2_WARP_DIR',         '/usr/local/etc/zapret2/warp');
+define('ZAPRET2_WGCF_BIN',         '/usr/local/bin/wgcf');
+define('ZAPRET2_WGCF_URL',         'https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_freebsd_amd64');
+define('ZAPRET2_WGCF_SHA',         '1d7742074215c7e4b4f574d0b5ab5675cd94e38e8ded88e1da29d9e681c746c3');
+define('ZAPRET2_WG_INC',           '/usr/local/pkg/wireguard/includes/wg.inc');
+define('ZAPRET2_LEARNED_FILE',     '/usr/local/etc/zapret2/state/learned.txt');
+define('ZAPRET2_ORCH_STRATEGIES',  '/usr/local/etc/zapret2/state/orch-strategies.txt');
+define('ZAPRET2_ORCH_REV',         '/usr/local/etc/zapret2/state/orch-strategies.rev');
+define('ZAPRET2_ORCH_FETCH',       '/usr/local/share/zapret2/orch-strategies-fetch.sh');
 
 // ---------------------------------------------------------------------------
 // Config read/write
@@ -31,6 +59,32 @@ function zapret2_get_config(): array
 {
     global $config;
     return $config['installedpackages']['zapret2']['config'][0] ?? [];
+}
+
+function zapret2_orch_settings(array $cfg): array
+{
+    $flag = static function (string $key, bool $default) use ($cfg): bool {
+        if (!array_key_exists($key, $cfg)) {
+            return $default;
+        }
+        return ($cfg[$key] ?? '') === 'on';
+    };
+    $count = static function (string $key, int $default) use ($cfg): int {
+        $n = (int) ($cfg[$key] ?? $default);
+        if ($n < 1 || $n > 20) {
+            return $default;
+        }
+        return $n;
+    };
+
+    return [
+        'strict'           => $flag('orch_strict', true),
+        'debug'            => $flag('orch_debug', false),
+        'discord_restart'  => $flag('orch_discord_restart', true),
+        'discord_fails'    => $count('orch_discord_fails', 3),
+        'lock_successes'   => $count('orch_lock_successes', 3),
+        'unlock_fails'     => $count('orch_unlock_fails', 3),
+    ];
 }
 
 function zapret2_save_config(array $cfg): void
@@ -172,6 +226,562 @@ function zapret2_get_profile_args(string $profile, array $cfg = []): array
     }
 }
 
+/**
+ * GUI labels. Flowseal presets are translations of
+ * https://github.com/flowseal/zapret-discord-youtube onto dvtws2
+ * (multi-profile --lua-desync, per zapret2UI Combo/PresetService).
+ */
+function zapret2_profile_labels(): array
+{
+    $labels = [];
+    foreach (zapret2_flowseal_specs() as $id => $spec) {
+        $labels[$id] = $spec['label'];
+    }
+    $labels += [
+        'safe'            => 'Legacy — multisplit only',
+        'default'         => 'Legacy — multisplit + fake TLS',
+        'multidisorder'   => 'Legacy — multidisorder + seqovl',
+        'fake_disorder'   => 'Legacy — fake TLS + multidisorder',
+        'wssize'          => 'Legacy — window size reduction',
+        'fake_aggressive' => 'Legacy — fake TLS ×15 + multidisorder',
+        'syndata'         => 'Legacy — SYN data',
+        'wssize_disorder' => 'Legacy — window size + multidisorder',
+        'tls_clone'       => 'Legacy — TLS ClientHello clone',
+        'custom'          => 'Custom — specify arguments manually',
+    ];
+    return $labels;
+}
+
+function zapret2_is_flowseal_profile(string $profile): bool
+{
+    return isset(zapret2_flowseal_specs()[$profile]);
+}
+
+function zapret2_blob_arg(string $name, string $file): string
+{
+    return '--blob=' . $name . ':@' . ZAPRET2_BLOB_DIR . '/' . $file;
+}
+
+function zapret2_list_arg(string $flag, string $file): string
+{
+    return $flag . '=' . ZAPRET2_LIST_DIR . '/' . $file;
+}
+
+function zapret2_local_cidrs(): array
+{
+    // Names in list-exclude.txt do not match a numeric Host like 192.168.0.1.
+    return [
+        '0.0.0.0/8',
+        '10.0.0.0/8',
+        '127.0.0.0/8',
+        '169.254.0.0/16',
+        '172.16.0.0/12',
+        '192.168.0.0/16',
+        '::1/128',
+        'fc00::/7',
+        'fe80::/10',
+    ];
+}
+
+function zapret2_local_ipset_arg(): string
+{
+    return '--ipset-ip=' . implode(',', zapret2_local_cidrs());
+}
+
+function zapret2_ipfw_load_local_table(): void
+{
+    mwexec('ipfw table 2 flush 2>/dev/null; true');
+    foreach (zapret2_local_cidrs() as $cidr) {
+        mwexec('ipfw table 2 add ' . $cidr . ' 2>/dev/null; true');
+    }
+}
+
+function zapret2_flowseal_globals(): array
+{
+    return [
+        '--ctrack-disable=0',
+        '--ipcache-lifetime=8400',
+        '--ipcache-hostname=1',
+        "--lua-init=fake_default_tls = tls_mod(fake_default_tls,'rnd,rndsni')",
+        zapret2_blob_arg('tls_google', 'tls_clienthello_www_google_com.bin'),
+        zapret2_blob_arg('quic_google', 'quic_initial_www_google_com.bin'),
+        zapret2_blob_arg('tls_vk', 'tls_clienthello_vk_com.bin'),
+        zapret2_blob_arg('quic_vk', 'quic_initial_vk_com.bin'),
+        zapret2_blob_arg('stun', 'stun.bin'),
+        zapret2_blob_arg('stun2', 'stun2.bin'),
+        zapret2_blob_arg('tls_sferum', 'tls_clienthello_www_sferum_ru.bin'),
+        zapret2_blob_arg('tls_sochi', 'tls_clienthello_sochi_park.bin'),
+    ];
+}
+
+/**
+ * @return array<string, array{label:string, mode:string, discord?:array, youtube?:array, other?:array, voice?:array}>
+ */
+function zapret2_flowseal_specs(): array
+{
+    $hfsGoogle = ['--lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-1000:tcp_md5:repeats=4'];
+    $hfsVk     = ['--lua-desync=hostfakesplit:host=vk.com:tcp_ts=-1000:tcp_md5:repeats=4'];
+    $ytFake    = [
+        '--lua-desync=fake:blob=tls_google:tcp_md5:tcp_seq=-10000:repeats=6',
+        '--lua-desync=multidisorder:pos=1,midsld',
+    ];
+    $sferum = static function (string $first): array {
+        return [
+            '--lua-desync=fake:blob=' . $first . ':tcp_ts=-1000:repeats=8',
+            '--lua-desync=fake:blob=tls_sferum:tcp_ts=-1000:repeats=8',
+            '--lua-desync=multisplit:pos=1,midsld:seqovl=664:seqovl_pattern=tls_sferum:optional',
+        ];
+    };
+    $voiceDefault = ['--lua-desync=fake:blob=quic_google:ip_autottl=-2,3-20:ip6_autottl=-2,3-20:repeats=2'];
+    $voiceVk      = ['--lua-desync=fake:blob=quic_vk:repeats=6'];
+    $alt11Discord = [
+        '--lua-desync=fake:blob=tls_google:tcp_ts=-1000:repeats=6',
+        '--lua-desync=multisplit:pos=1,midsld:seqovl=681:seqovl_pattern=tls_google:optional',
+    ];
+    $altFakeSplit = [
+        '--lua-desync=fake:blob=tls_google:tcp_ts=-1000:repeats=6',
+        '--lua-desync=fakedsplit:tcp_ts=-1000',
+    ];
+    $mail = [
+        '--lua-desync=fake:blob=tls_sochi:tcp_ts=-1000:repeats=5',
+        '--lua-desync=fake:blob=stun2:tcp_ts=-1000:repeats=5',
+        '--lua-desync=hostfakesplit:host=mail.ru:tcp_ts=-1000:repeats=5:nofake2',
+    ];
+
+    return [
+        'fs_orch' => [
+            'label' => 'Orchestrator — learns a strategy per site',
+            'mode'  => 'orchestrator',
+        ],
+        'z2_preset' => [
+            'label' => 'Zapret2 preset — YouTube list, then the rest',
+            'mode'  => 'wiki',
+        ],
+        'fs_combo' => [
+            'label'   => 'Flowseal — start here (hostfakesplit + YouTube fake)',
+            'mode'    => 'combo',
+            'discord' => $hfsGoogle,
+            'youtube' => $ytFake,
+            'other'   => $hfsGoogle,
+            'voice'   => $voiceDefault,
+        ],
+        'fs_vk' => [
+            'label'   => 'Flowseal — VK disguise (hostfakesplit vk.com)',
+            'mode'    => 'combo',
+            'discord' => $hfsVk,
+            'youtube' => $ytFake,
+            'other'   => $hfsVk,
+            'voice'   => $voiceDefault,
+        ],
+        'fs_alt10' => [
+            'label'   => 'Flowseal ALT10 — double fake + TCP timestamp',
+            'mode'    => 'combo',
+            'discord' => [
+                '--lua-desync=fake:blob=tls_google:tcp_ts=-1000:repeats=6',
+                '--lua-desync=fake:blob=tls_vk:tcp_ts=-1000:repeats=6',
+            ],
+            'youtube' => ['--lua-desync=fake:blob=tls_google:tcp_ts=-1000:ip_id=zero:repeats=6'],
+            'other'   => [
+                '--lua-desync=fake:blob=tls_google:tcp_ts=-1000:repeats=6',
+                '--lua-desync=fake:blob=tls_vk:tcp_ts=-1000:repeats=6',
+            ],
+            'voice'   => $voiceVk,
+        ],
+        'fs_alt11' => [
+            'label'   => 'Flowseal ALT11 — fake + seqovl overlap',
+            'mode'    => 'combo',
+            'discord' => $alt11Discord,
+            'youtube' => [
+                '--lua-desync=fake:blob=tls_google:tcp_ts=-1000:repeats=6',
+                '--lua-desync=multisplit:pos=1,midsld:seqovl=681:seqovl_pattern=tls_google:ip_id=zero:optional',
+            ],
+            'other'   => [
+                '--lua-desync=fake:blob=tls_google:tcp_ts=-1000:repeats=6',
+                '--lua-desync=multisplit:pos=1,midsld:seqovl=664:seqovl_pattern=tls_google:optional',
+            ],
+            'voice'   => $voiceVk,
+        ],
+        'fs_alt11_sferum' => [
+            'label'   => 'Flowseal ALT11 — Sferum disguise',
+            'mode'    => 'combo',
+            'discord' => $sferum('stun2'),
+            'youtube' => [
+                '--lua-desync=fake:blob=tls_google:tcp_ts=-1000:ip_id=zero:repeats=8',
+                '--lua-desync=multisplit:pos=1,midsld:seqovl=681:seqovl_pattern=tls_google:ip_id=zero:optional',
+            ],
+            'other'   => $sferum('stun2'),
+            'voice'   => $voiceVk,
+        ],
+        'fs_alt12' => [
+            'label'   => 'Flowseal ALT12 — Sferum + hostfakesplit',
+            'mode'    => 'combo',
+            'discord' => $sferum('stun'),
+            'youtube' => ['--lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-1000:ip_id=zero'],
+            'other'   => $sferum('stun'),
+            'voice'   => $voiceVk,
+        ],
+        'fs_alt13' => [
+            'label'   => 'Flowseal ALT13 — Mail.ru disguise',
+            'mode'    => 'combo',
+            'discord' => $mail,
+            'youtube' => ['--lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-1000'],
+            'other'   => $mail,
+            'voice'   => $voiceVk,
+        ],
+        'fs_general' => [
+            'label'   => 'Flowseal general — multisplit seqovl',
+            'mode'    => 'combo',
+            'discord' => ['--lua-desync=multisplit:pos=2:seqovl=681:seqovl_pattern=tls_google:optional'],
+            'youtube' => ['--lua-desync=multisplit:pos=2:seqovl=681:seqovl_pattern=tls_google:ip_id=zero:optional'],
+            'other'   => ['--lua-desync=multisplit:pos=2:seqovl=568:seqovl_pattern=tls_google:optional'],
+            'voice'   => $voiceDefault,
+        ],
+        'fs_alt' => [
+            'label'   => 'Flowseal ALT — fake + fakedsplit',
+            'mode'    => 'combo',
+            'discord' => $altFakeSplit,
+            'youtube' => $altFakeSplit,
+            'other'   => $altFakeSplit,
+            'voice'   => $voiceDefault,
+        ],
+        'fs_wssize' => [
+            'label'   => 'Flowseal — TCP window (wssize)',
+            'mode'    => 'combo',
+            'discord' => [
+                '--lua-desync=multisplit:pos=2,midsld-2:seqovl=1:seqovl_pattern=tls_google:optional',
+                '--lua-desync=wssize:wsize=1:scale=6',
+            ],
+            'youtube' => $ytFake,
+            'other'   => [
+                '--lua-desync=multisplit:pos=2,midsld-2:seqovl=1:seqovl_pattern=tls_google:optional',
+                '--lua-desync=wssize:wsize=1:scale=6',
+            ],
+            'voice'   => $voiceDefault,
+        ],
+        'fs_voice' => [
+            'label' => 'Flowseal — Discord voice only',
+            'mode'  => 'voice',
+        ],
+        'fs_circular' => [
+            'label' => 'Flowseal — Discord adaptive (circular)',
+            'mode'  => 'circular',
+        ],
+    ];
+}
+
+function zapret2_flowseal_combo_argv(array $discord, array $youtube, array $other, array $voice): array
+{
+    $discordList = zapret2_list_arg('--hostlist', 'list-discord.txt');
+    $googleLists = zapret2_list_group(['list-google.txt', 'list-user.txt']);
+    $excludeList = zapret2_list_arg('--hostlist-exclude', 'list-exclude.txt');
+
+    return array_merge(
+        zapret2_flowseal_globals(),
+        [
+            '--filter-tcp=80', '--filter-l7=http', $excludeList,
+            '--out-range=-d10', '--payload=http_req',
+            '--lua-desync=fake:blob=fake_default_http:ip_autottl=-2,3-20:ip6_autottl=-2,3-20:tcp_md5',
+            '--lua-desync=fakedsplit:ip_autottl=-2,3-20:ip6_autottl=-2,3-20:tcp_md5',
+            '--new',
+            '--filter-tcp=443-65535', '--filter-l7=tls', $discordList,
+            '--out-range=-d10', '--payload=tls_client_hello',
+        ],
+        $discord,
+        [
+            '--new',
+            '--filter-tcp=443-65535', '--filter-l7=tls', ...$googleLists,
+            '--out-range=-d10', '--payload=tls_client_hello',
+        ],
+        $youtube,
+        [
+            '--new',
+            '--filter-tcp=443-65535', '--filter-l7=tls', $excludeList,
+            '--out-range=-d10', '--payload=tls_client_hello',
+        ],
+        $other,
+        [
+            '--new',
+            '--filter-udp=443-65535', '--filter-l7=quic', ...$googleLists, '--payload=quic_initial',
+            '--lua-desync=fake:blob=quic_google:repeats=11',
+            '--new',
+            '--filter-udp=443-65535', '--filter-l7=quic', $discordList, '--payload=quic_initial',
+            '--lua-desync=fake:blob=quic_google:repeats=11',
+            '--new',
+            '--filter-udp=443-65535', '--filter-l7=quic', $excludeList, '--payload=quic_initial',
+            '--lua-desync=fake:blob=fake_default_quic:repeats=6',
+            '--new',
+            '--filter-udp=19294-19344,50000-65535', '--filter-l7=discord,stun',
+        ],
+        $voice
+    );
+}
+
+function zapret2_wiki_argv(): array
+{
+    // The six-profile example from the Zapret2 preset notes, without Windows
+    // capture flags. YouTube is matched first; everything else is the next profile.
+    $youtube = zapret2_list_group(['list-google.txt', 'list-user.txt']);
+    $skipExclude = zapret2_list_arg('--hostlist-exclude', 'list-exclude.txt');
+    $ttl = 'ip_autottl=-2,3-20:ip6_autottl=-2,3-20';
+
+    return array_merge(zapret2_flowseal_globals(), [
+        '--blob=zero:0x00000000000000000000000000000000',
+        '--name=HTTP',
+        '--filter-tcp=80', '--filter-l7=http', $skipExclude,
+        '--out-range=-d10', '--payload=http_req',
+        '--lua-desync=fake:blob=fake_default_http:' . $ttl . ':tcp_md5',
+        '--lua-desync=fakedsplit:' . $ttl . ':tcp_md5',
+        '--new',
+        '--name=YouTube TLS',
+        '--filter-tcp=443', '--filter-l7=tls', ...$youtube,
+        '--out-range=-d10', '--payload=tls_client_hello',
+        '--lua-desync=fake:blob=fake_default_tls:tcp_md5:repeats=11:tls_mod=rnd,dupsid,sni=www.google.com',
+        '--lua-desync=multidisorder:pos=1,midsld',
+        '--new',
+        '--name=Other TLS',
+        '--filter-tcp=443-65535', '--filter-l7=tls', $skipExclude,
+        '--out-range=-d10', '--payload=tls_client_hello',
+        '--lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000:repeats=6',
+        '--lua-desync=multidisorder:pos=midsld',
+        '--new',
+        '--name=YouTube QUIC',
+        '--filter-udp=443', '--filter-l7=quic', ...$youtube,
+        '--out-range=-d10', '--payload=quic_initial',
+        '--lua-desync=fake:blob=quic_google:repeats=11',
+        '--new',
+        '--name=Other QUIC',
+        '--filter-udp=443-65535', '--filter-l7=quic', $skipExclude,
+        '--out-range=-d10', '--payload=quic_initial',
+        '--lua-desync=fake:blob=fake_default_quic:repeats=11',
+        '--new',
+        '--name=Discord and STUN',
+        '--filter-udp=443-65535', '--filter-l7=discord,stun',
+        '--out-range=-d10', '--payload=stun,discord_ip_discovery',
+        '--lua-desync=fake:blob=zero:repeats=2',
+    ]);
+}
+
+function zapret2_orchestrator_argv(): array
+{
+    $exclude = zapret2_list_arg('--hostlist', 'list-exclude.txt');
+    $skipExclude = zapret2_list_arg('--hostlist-exclude', 'list-exclude.txt');
+    $video = zapret2_list_arg('--hostlist', 'list-googlevideo.txt');
+    // key= splits the memory of http/tls/quic/discord so a restart restores the right one.
+    $circular = static function (string $key): string {
+        return '--lua-desync=circular:fails=5:time=60:retrans=3:maxseq=8192:inseq=2048:key=' . $key;
+    };
+
+    return array_merge(
+        zapret2_flowseal_globals(),
+        zapret2_orch_extra_blobs(),
+        [
+        // Local, loopback and link-local addresses. list-exclude.txt is names only,
+        // so a request to 192.168.0.1 would otherwise reach circular.
+        '--filter-tcp=80,443-65535', zapret2_local_ipset_arg(), '--lua-desync=pass',
+        '--new',
+        '--filter-udp=443-65535', zapret2_local_ipset_arg(), '--lua-desync=pass',
+        '--new',
+        // Banks, government, Yandex, VK, stores: do not touch.
+        '--filter-tcp=80,443-65535', $exclude, '--lua-desync=pass',
+        '--new',
+        '--filter-udp=443-65535', $exclude, '--lua-desync=pass',
+        '--new',
+        // HTTP. circular remembers the working strategy for each hostname.
+        '--filter-tcp=80', '--filter-l7=http', $skipExclude,
+        '--out-range=-d10', '--payload=http_req',
+        $circular('http'),
+        ],
+        zapret2_orch_channel('http'),
+        [
+        '--new',
+        // Video CDN. The youtube.com page opens with the rotating strategy, but a
+        // googlevideo ClientHello is dropped. Fake a google hello, then split the real one.
+        '--filter-tcp=443-65535', '--filter-l7=tls', $video,
+        '--out-range=-d10', '--payload=tls_client_hello',
+        '--lua-desync=fake:blob=tls_google:tcp_md5:tcp_seq=-10000:repeats=6',
+        '--lua-desync=multidisorder:pos=1,midsld',
+        '--new',
+        // No hostlist here. A Chrome ClientHello is larger than one packet, and the
+        // name is only known at the end. A hostlist filter lets the first packet
+        // out untouched, so DPI sees googlevideo before any strategy runs.
+        '--filter-tcp=443-65535', '--filter-l7=tls',
+        '--in-range=-s5556', '--out-range=-d10', '--payload=tls_client_hello',
+        $circular('tls'),
+        ],
+        zapret2_orch_channel('tls'),
+        [
+        '--new',
+        '--filter-udp=443-65535', '--filter-l7=quic', $video, '--payload=quic_initial',
+        '--lua-desync=fake:blob=quic_google:repeats=11',
+        '--new',
+        '--filter-udp=443-65535', '--filter-l7=quic', '--payload=quic_initial',
+        $circular('quic'),
+        ],
+        zapret2_orch_channel('quic'),
+        [
+        '--new',
+        '--filter-udp=19294-19344,50000-65535', '--filter-l7=discord,stun',
+        $circular('discord'),
+        ],
+        zapret2_orch_channel('discord')
+    );
+}
+
+function zapret2_orch_builtin_strategies(): array
+{
+    return [
+        'http' => [
+            '--lua-desync=fake:blob=fake_default_http:tcp_md5:strategy=1',
+            '--lua-desync=multisplit:pos=method+2:strategy=2',
+            '--lua-desync=fakedsplit:tcp_md5:strategy=3',
+        ],
+        'tls' => [
+            '--lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-1000:tcp_md5:repeats=4:strategy=1',
+            '--lua-desync=hostfakesplit:host=vk.com:tcp_ts=-1000:tcp_md5:repeats=4:strategy=2',
+            '--lua-desync=fake:blob=tls_google:tcp_md5:tcp_seq=-10000:repeats=6:strategy=3',
+            '--lua-desync=multidisorder:pos=1,midsld:strategy=3',
+            '--lua-desync=fake:blob=tls_google:tcp_ts=-1000:repeats=6:strategy=4',
+            '--lua-desync=fake:blob=tls_vk:tcp_ts=-1000:repeats=6:strategy=4',
+            '--lua-desync=fake:blob=tls_google:tcp_ts=-1000:repeats=6:strategy=5',
+            '--lua-desync=multisplit:pos=1,midsld:seqovl=681:seqovl_pattern=tls_google:optional:strategy=5',
+            '--lua-desync=multisplit:pos=2:seqovl=681:seqovl_pattern=tls_google:optional:strategy=6',
+            '--lua-desync=fake:blob=tls_google:tcp_ts=-1000:repeats=6:strategy=7',
+            '--lua-desync=fakedsplit:tcp_ts=-1000:strategy=7',
+        ],
+        'quic' => [
+            '--lua-desync=fake:blob=quic_google:repeats=11:strategy=1',
+            '--lua-desync=fake:blob=quic_vk:repeats=6:strategy=2',
+            '--lua-desync=fake:blob=fake_default_quic:repeats=6:strategy=3',
+        ],
+        'discord' => [
+            '--lua-desync=fake:blob=quic_google:ip_autottl=-2,3-20:ip6_autottl=-2,3-20:repeats=2:strategy=1',
+            '--lua-desync=fake:blob=quic_vk:repeats=6:strategy=2',
+        ],
+    ];
+}
+
+function zapret2_orch_strategy_ok(string $line): bool
+{
+    if (!preg_match('/^--lua-desync=([a-z_]+)(?::[A-Za-z0-9_.=+,:-]+)?$/', $line, $match)) {
+        return false;
+    }
+    return in_array($match[1], [
+        'fake', 'multisplit', 'multidisorder', 'fakedsplit', 'hostfakesplit',
+        'syndata', 'wssize', 'pass', 'send',
+    ], true);
+}
+
+function zapret2_orch_read_strategies(): array
+{
+    $out = [
+        'http' => [], 'tls' => [], 'quic' => [], 'discord' => [], 'blobs' => [],
+    ];
+    if (!is_file(ZAPRET2_ORCH_STRATEGIES)) {
+        return $out;
+    }
+    $section = '';
+    $builtin = [
+        'fake_default_http', 'fake_default_tls', 'fake_default_quic',
+        'tls_google', 'quic_google', 'tls_vk', 'quic_vk',
+        'stun', 'stun2', 'tls_sferum', 'tls_sochi',
+    ];
+    foreach (file(ZAPRET2_ORCH_STRATEGIES, FILE_IGNORE_NEW_LINES) ?: [] as $line) {
+        $line = trim($line);
+        if ($line === '' || $line[0] === '#') {
+            continue;
+        }
+        if (preg_match('/^\[(http|tls|quic|discord|blobs)]$/', $line, $match)) {
+            $section = $match[1];
+            continue;
+        }
+        if ($section === 'blobs' && preg_match('/^([A-Za-z0-9_]+)=(0x[0-9A-Fa-f]{2,8192}|[A-Za-z0-9._-]+\.bin)$/', $line, $match)) {
+            if (in_array($match[1], $builtin, true)) {
+                continue;
+            }
+            if (str_starts_with($match[2], '0x')) {
+                $out['blobs'][] = '--blob=' . $match[1] . ':' . $match[2];
+                continue;
+            }
+            if (str_contains($match[2], '..')) {
+                continue;
+            }
+            $path = ZAPRET2_BLOB_DIR . '/' . $match[2];
+            if (is_file($path)) {
+                $out['blobs'][] = '--blob=' . $match[1] . ':@' . $path;
+            }
+            continue;
+        }
+        if (isset($out[$section]) && $section !== 'blobs' && zapret2_orch_strategy_ok($line)) {
+            $out[$section][] = $line;
+        }
+    }
+    return $out;
+}
+
+function zapret2_orch_channel(string $name): array
+{
+    $loaded = zapret2_orch_read_strategies();
+    if (!empty($loaded[$name])) {
+        return $loaded[$name];
+    }
+    return zapret2_orch_builtin_strategies()[$name] ?? [];
+}
+
+function zapret2_orch_extra_blobs(): array
+{
+    return zapret2_orch_read_strategies()['blobs'];
+}
+
+function zapret2_flowseal_argv(string $profile): array
+{
+    $spec = zapret2_flowseal_specs()[$profile] ?? null;
+    if ($spec === null) {
+        return [];
+    }
+    if (($spec['mode'] ?? '') === 'orchestrator') {
+        return zapret2_orchestrator_argv();
+    }
+    if (($spec['mode'] ?? '') === 'wiki') {
+        return zapret2_wiki_argv();
+    }
+    if (($spec['mode'] ?? '') === 'combo') {
+        return zapret2_flowseal_combo_argv(
+            $spec['discord'],
+            $spec['youtube'],
+            $spec['other'],
+            $spec['voice']
+        );
+    }
+    if ($spec['mode'] === 'voice') {
+        return array_merge(zapret2_flowseal_globals(), [
+            '--filter-tcp=443-65535', '--filter-l7=tls',
+            zapret2_list_arg('--hostlist', 'list-discord.txt'),
+            '--out-range=-d10', '--payload=tls_client_hello',
+            '--lua-desync=multisplit:pos=2,midsld-2:seqovl=1:seqovl_pattern=tls_google:optional',
+            '--new',
+            '--filter-udp=19294-19344,50000-65535', '--filter-l7=discord,stun',
+            '--lua-desync=fake:blob=quic_google:repeats=6',
+        ]);
+    }
+    $discordList = zapret2_list_arg('--hostlist', 'list-discord.txt');
+    return array_merge(zapret2_flowseal_globals(), [
+        '--filter-tcp=443-65535', '--filter-l7=tls', $discordList,
+        '--in-range=-s5556', '--out-range=-d10', '--payload=tls_client_hello',
+        '--lua-desync=circular:fails=2:time=300',
+        '--lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-1000:tcp_md5:repeats=4:strategy=1',
+        '--lua-desync=fake:blob=tls_google:tcp_ts=-1000:repeats=6:strategy=2',
+        '--lua-desync=fake:blob=tls_vk:tcp_ts=-1000:repeats=6:strategy=2',
+        '--lua-desync=fake:blob=tls_google:tcp_ts=-1000:repeats=6:strategy=3',
+        '--lua-desync=multisplit:pos=1,midsld:seqovl=681:seqovl_pattern=tls_google:strategy=3:optional',
+        '--new',
+        '--filter-udp=443-65535', '--filter-l7=quic', $discordList, '--payload=quic_initial',
+        '--lua-desync=fake:blob=quic_google:repeats=11',
+        '--new',
+        '--filter-udp=19294-19344,50000-65535', '--filter-l7=discord,stun',
+        '--lua-desync=fake:blob=quic_vk:repeats=6',
+    ]);
+}
+
 // ---------------------------------------------------------------------------
 // Discord hostlist writer
 // ---------------------------------------------------------------------------
@@ -296,7 +906,6 @@ function zapret2_build_command(): string
 {
     $cfg     = zapret2_get_config();
     $profile = $cfg['profile'] ?? 'default';
-    $args    = zapret2_get_profile_args($profile, $cfg);
 
     $divertPort = zapret2_sanitize_port((int) ($cfg['divert_port'] ?? ZAPRET2_DIVERT_PORT));
 
@@ -313,23 +922,46 @@ function zapret2_build_command(): string
     $parts[] = '--lua-init=@' . escapeshellarg(ZAPRET2_LUA_DIR . '/zapret-lib.lua');
     $parts[] = '--lua-init=@' . escapeshellarg(ZAPRET2_LUA_DIR . '/zapret-antidpi.lua');
 
-    // Append profile Lua desync arguments
-    foreach ($args as $arg) {
-        $parts[] = $arg;
+    if (zapret2_is_flowseal_profile($profile)) {
+        if ($profile === 'fs_circular' || $profile === 'fs_orch') {
+            $parts[] = '--lua-init=@' . escapeshellarg(ZAPRET2_LUA_DIR . '/zapret-auto.lua');
+        }
+        if ($profile === 'fs_orch') {
+            $orch = zapret2_orch_settings($cfg);
+            $parts[] = '--lua-init=' . escapeshellarg('z2_lock_successes=' . $orch['lock_successes']);
+            $parts[] = '--lua-init=' . escapeshellarg('z2_unlock_fails=' . $orch['unlock_fails']);
+            $parts[] = '--lua-init=' . escapeshellarg('z2_strict=' . ($orch['strict'] ? 'true' : 'false'));
+            $parts[] = '--lua-init=' . escapeshellarg('z2_discord_restart=' . ($orch['discord_restart'] ? 'true' : 'false'));
+            $parts[] = '--lua-init=' . escapeshellarg('z2_discord_fails=' . $orch['discord_fails']);
+            $parts[] = '--lua-init=@' . escapeshellarg(ZAPRET2_LUA_DIR . '/zapret-learn.lua');
+        }
+        // Multi-profile argv. Quote each token: lua-init expressions contain spaces.
+        foreach (zapret2_flowseal_argv($profile) as $arg) {
+            $parts[] = escapeshellarg($arg);
+        }
+    } else {
+        $args = zapret2_get_profile_args($profile, $cfg);
+        foreach ($args as $arg) {
+            $parts[] = $arg;
+        }
+
+        // Legacy profiles: a hostlist limits the only profile to those names.
+        // Several --hostlist options match any of them.
+        if (($cfg['discord_enabled'] ?? '') === 'on') {
+            $parts[] = '--hostlist=' . escapeshellarg(ZAPRET2_DISCORD_HOSTLIST);
+        }
+        if (($cfg['youtube_enabled'] ?? '') === 'on') {
+            $parts[] = '--hostlist=' . escapeshellarg(ZAPRET2_YOUTUBE_HOSTLIST);
+        }
+        if ((($cfg['discord_enabled'] ?? '') === 'on' || ($cfg['youtube_enabled'] ?? '') === 'on')
+            && zapret2_list_count('list-user.txt') > 0) {
+            $parts[] = '--hostlist=' . escapeshellarg(ZAPRET2_LIST_DIR . '/list-user.txt');
+        }
     }
 
-    // Discord hostlist filter
-    if (($cfg['discord_enabled'] ?? '') === 'on') {
-        $parts[] = '--hostlist=' . escapeshellarg(ZAPRET2_DISCORD_HOSTLIST);
-    }
-
-    // YouTube hostlist filter
-    if (($cfg['youtube_enabled'] ?? '') === 'on') {
-        $parts[] = '--hostlist=' . escapeshellarg(ZAPRET2_YOUTUBE_HOSTLIST);
-    }
-
-    // Debug logging
-    if (($cfg['debug'] ?? '') === 'on') {
+    // Debug logging. The orchestra "save debug file" switch writes into the same log.
+    $orchDebug = ($profile === 'fs_orch') && zapret2_orch_settings($cfg)['debug'];
+    if (($cfg['debug'] ?? '') === 'on' || $orchDebug) {
         $parts[] = '--debug';
     }
 
@@ -380,18 +1012,38 @@ function zapret2_add_ipfw_rule(): void
     // Re-enable pf after ipfw load (required for pfSense 2.6.0+)
     mwexec('pfctl -d 2>/dev/null; pfctl -e 2>/dev/null; true');
 
+    // 98/99 were an inbound divert experiment. Reinjecting those packets
+    // looped. Drop them if a previous start left them behind.
+    mwexec('ipfw delete 98 2>/dev/null; true');
+    mwexec('ipfw delete 99 2>/dev/null; true');
     mwexec('ipfw delete 100 2>/dev/null; true');
     mwexec('ipfw delete 101 2>/dev/null; true');
     mwexec('ipfw delete 102 2>/dev/null; true');
+    zapret2_ipfw_load_local_table();
 
-    // When any hostlist mode is on, use 'any' — dvtws2 filters by domain itself.
-    // When both are off, optionally restrict to alias table(1).
+    // Flowseal presets carry their own hostlists and need Discord media (high TCP)
+    // plus QUIC and voice (high UDP). dvtws2 passes packets that match no profile.
+    // table(2) is local, loopback and link-local: never divert those destinations.
+    // Divert is outbound only. pf route-to (a policy route or a MultiWAN
+    // member) sends the packet out before this hook, so that traffic is not
+    // desynced and keeps the gateway pf chose.
+    $profile = $cfg['profile'] ?? 'default';
+    $public = "not 'table(2)'";
+    if (zapret2_is_flowseal_profile($profile)) {
+        mwexec("ipfw add 100 divert {$divertPort} tcp from any to {$public} 80,443-65535 out not diverted not sockarg");
+        mwexec("ipfw add 101 divert {$divertPort} udp from any to {$public} 443-65535 out not diverted not sockarg");
+        return;
+    }
+
+    // Hostlists filter by name inside dvtws2. Destinations in table(2) stay out
+    // of the divert. An alias, when set and both hostlists are off, limits
+    // the destination to table(1).
     if ($discordOn || $youtubeOn) {
-        $tcpDst = 'any';
+        $tcpDst = $public;
     } elseif ($aliasName !== '' && zapret2_resolve_alias_to_table()) {
         $tcpDst = "'table(1)'";
     } else {
-        $tcpDst = 'any';
+        $tcpDst = $public;
         if ($aliasName !== '') {
             mwexec('ipfw table 1 flush 2>/dev/null; true');
         }
@@ -402,14 +1054,12 @@ function zapret2_add_ipfw_rule(): void
 
     // UDP 443 (QUIC): add when Discord UDP or YouTube QUIC is enabled
     if ($discordUdpOn || $youtubeQuicOn) {
-        mwexec('ipfw add 101 divert ' . $divertPort .
-            ' udp from any to any 443 out not diverted not sockarg');
+        mwexec("ipfw add 101 divert {$divertPort} udp from any to {$public} 443 out not diverted not sockarg");
     }
 
     // Discord voice/video UDP ports (only when Discord UDP is on)
     if ($discordUdpOn) {
-        mwexec('ipfw add 102 divert ' . $divertPort .
-            ' udp from any to any 50000-65535 out not diverted not sockarg');
+        mwexec("ipfw add 102 divert {$divertPort} udp from any to {$public} 50000-65535 out not diverted not sockarg");
     }
 }
 
@@ -419,6 +1069,7 @@ function zapret2_remove_ipfw_rule(): void
     mwexec('ipfw delete 101 2>/dev/null; true');
     mwexec('ipfw delete 102 2>/dev/null; true');
     mwexec('ipfw table 1 flush 2>/dev/null; true');
+    mwexec('ipfw table 2 flush 2>/dev/null; true');
 }
 
 // ---------------------------------------------------------------------------
@@ -452,12 +1103,44 @@ function zapret2_get_pids(): array
     return $pids;
 }
 
+function zapret2_prepare_learn_state(): void
+{
+    // dvtws2 drops to this uid before it runs Lua, so the state dir must
+    // already be writable by it. Root creates the directory at start.
+    $dir = ZAPRET2_LUA_DIR . '/state';
+    if (!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir)) {
+        zapret2_log('ERROR: cannot create ' . $dir);
+        return;
+    }
+    @chmod($dir, 0755);
+    $owned = @chown($dir, 2147483647);
+    if (!$owned) {
+        @chmod($dir, 0777);
+    }
+    // The separate learn.log is no longer used. Events go to zapret2.log.
+    @unlink($dir . '/learn.log');
+    @unlink($dir . '/learn.log.1');
+    // An existing state file created by root is not writable by dvtws2.
+    foreach ([ZAPRET2_LEARNED_FILE] as $path) {
+        if (!is_file($path)) {
+            continue;
+        }
+        if ($owned && @chown($path, 2147483647)) {
+            @chmod($path, 0644);
+        } else {
+            @chmod($path, 0666);
+        }
+    }
+}
+
 function zapret2_start(): bool
 {
     if (zapret2_is_running()) {
         zapret2_log('already running, skipping start');
         return true;
     }
+
+    zapret2_prepare_learn_state();
 
     zapret2_log('loading kernel modules');
     zapret2_load_kernel_modules();
@@ -469,6 +1152,18 @@ function zapret2_start(): bool
     zapret2_add_ipfw_rule();
 
     $cfg = zapret2_get_config();
+    if (($cfg['profile'] ?? '') === 'fs_orch') {
+        // --daemon closes stdio, so the dropped uid must be able to open the log.
+        if (!is_file(ZAPRET2_LOG_FILE)) {
+            @touch(ZAPRET2_LOG_FILE);
+        }
+        if (@chown(ZAPRET2_LOG_FILE, 2147483647)) {
+            @chmod(ZAPRET2_LOG_FILE, 0644);
+        } else {
+            @chmod(ZAPRET2_LOG_FILE, 0666);
+        }
+        zapret2_log('orchestrator learning events follow in this log');
+    }
     if (($cfg['discord_enabled'] ?? '') === 'on') {
         zapret2_write_discord_hostlist();
         zapret2_log('discord hostlist written to ' . ZAPRET2_DISCORD_HOSTLIST);
@@ -540,10 +1235,28 @@ function zapret2_get_status(): array
         $logLines = array_slice(file(ZAPRET2_LOG_FILE, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES), -20);
     }
 
+    $ipfw = [];
+    foreach (['100', '101', '102'] as $rule) {
+        $line = [];
+        exec('ipfw -a list ' . $rule . ' 2>/dev/null', $line);
+        foreach ($line as $row) {
+            if (preg_match('/^0*' . $rule . '\s+(\d+)\s+(\d+)\s+(.*)$/', trim($row), $m)) {
+                $ipfw[] = [
+                    'rule'  => $rule,
+                    'pkts'  => (int) $m[1],
+                    'bytes' => (int) $m[2],
+                    'text'  => $m[3],
+                ];
+                break;
+            }
+        }
+    }
+
     return [
         'enabled'         => ($cfg['enabled'] ?? '') === 'on',
         'running'         => $running,
         'pids'            => $pids,
+        'ipfw'            => $ipfw,
         'profile'         => $cfg['profile'] ?? 'default',
         'divert_port'     => $cfg['divert_port'] ?? ZAPRET2_DIVERT_PORT,
         'alias_name'      => $cfg['alias_name'] ?? '',
@@ -589,6 +1302,17 @@ function zapret2_status_html(): string
         ? ('TCP ' . ($s['youtube_quic'] ? '+ QUIC' : 'only'))
         : '<em>off</em>';
 
+    $ipfwHtml = '';
+    foreach ($s['ipfw'] ?? [] as $rule) {
+        $ipfwHtml .= '<div><code>' . htmlspecialchars($rule['rule']) . '</code> '
+            . number_format($rule['pkts']) . ' packets, '
+            . number_format($rule['bytes']) . ' bytes — '
+            . htmlspecialchars($rule['text']) . '</div>';
+    }
+    if ($ipfwHtml === '') {
+        $ipfwHtml = '<em>no divert rules</em>';
+    }
+
     return <<<HTML
 <div class="panel panel-default" id="zapret2-status-panel">
   <div class="panel-heading"><h2 class="panel-title">Zapret2 Status</h2></div>
@@ -608,8 +1332,10 @@ function zapret2_status_html(): string
       <dd>{$youtubeDisplay}</dd>
       <dt>Processes</dt>
       <dd>{$pidStr}</dd>
+      <dt>IPFW counters</dt>
+      <dd>{$ipfwHtml}<div class="text-muted" style="margin-top:4px">Reload this page while opening a site. If the packet numbers grow, that traffic is going through dvtws2.</div></dd>
     </dl>
-    <h4>Recent log entries</h4>
+    <h4>Recent log entries <a href="/zapret2/zapret2_log.php" class="btn btn-xs btn-default" style="margin-left:8px">Open log</a></h4>
     <pre style="max-height:200px;overflow-y:auto;font-size:12px;padding:8px 12px">{$logHtml}</pre>
   </div>
 </div>
@@ -620,20 +1346,275 @@ HTML;
 // Logging
 // ---------------------------------------------------------------------------
 
+function zapret2_learned_channel(string $askey): string
+{
+    return [
+        'http'    => 'HTTP',
+        'tls'     => 'HTTPS',
+        'quic'    => 'QUIC',
+        'discord' => 'Discord voice',
+    ][$askey] ?? $askey;
+}
+
+function zapret2_learned_strategy_name(string $askey, int $n): string
+{
+    $names = [
+        'http' => [
+            1 => 'fake HTTP',
+            2 => 'multisplit',
+            3 => 'fakedsplit',
+        ],
+        'tls' => [
+            1 => 'hostfakesplit google.com',
+            2 => 'hostfakesplit vk.com',
+            3 => 'fake google + multidisorder',
+            4 => 'ALT10 double fake',
+            5 => 'ALT11 fake + seqovl',
+            6 => 'multisplit seqovl',
+            7 => 'fake + fakedsplit',
+        ],
+        'quic' => [
+            1 => 'fake QUIC google',
+            2 => 'fake QUIC vk',
+            3 => 'fake QUIC default',
+        ],
+        'discord' => [
+            1 => 'fake google, auto TTL',
+            2 => 'fake QUIC vk',
+        ],
+    ];
+
+    return $names[$askey][$n] ?? ('strategy ' . $n);
+}
+
+function zapret2_read_learned(): array
+{
+    if (!is_file(ZAPRET2_LEARNED_FILE)) {
+        return [];
+    }
+    $lines = file(ZAPRET2_LEARNED_FILE, FILE_IGNORE_NEW_LINES);
+    if ($lines === false) {
+        return [];
+    }
+
+    $rows = [];
+    foreach ($lines as $line) {
+        $line = trim($line);
+        if ($line === '' || $line[0] === '#') {
+            continue;
+        }
+        if (!preg_match('/^([A-Za-z0-9_-]+)[ \t]+([A-Za-z0-9_.:-]+)[ \t]+(\d+)$/', $line, $m)) {
+            continue;
+        }
+        $n = (int) $m[3];
+        if ($n < 1 || $n > 16) {
+            continue;
+        }
+        $rows[] = [
+            'askey'    => $m[1],
+            'host'     => $m[2],
+            'strategy' => $n,
+        ];
+    }
+
+    $order = ['http' => 0, 'tls' => 1, 'quic' => 2, 'discord' => 3];
+    usort($rows, static function (array $a, array $b) use ($order): int {
+        $byChannel = ($order[$a['askey']] ?? 9) <=> ($order[$b['askey']] ?? 9);
+        return $byChannel !== 0 ? $byChannel : strcmp($a['host'], $b['host']);
+    });
+
+    return $rows;
+}
+
+function zapret2_read_learn_log(int $max = 40): array
+{
+    if (!is_file(ZAPRET2_LOG_FILE)) {
+        return [];
+    }
+    $fh = fopen(ZAPRET2_LOG_FILE, 'rb');
+    if ($fh === false) {
+        return [];
+    }
+    $size = filesize(ZAPRET2_LOG_FILE);
+    if ($size !== false && $size > 524288) {
+        fseek($fh, -524288, SEEK_END);
+        fgets($fh);
+    }
+    $lines = [];
+    while (($line = fgets($fh)) !== false) {
+        if (strpos($line, 'zapret2-learn:') === false) {
+            continue;
+        }
+        $line = rtrim($line, "\r\n");
+        if ($line !== '') {
+            $lines[] = $line;
+        }
+    }
+    fclose($fh);
+
+    return array_slice($lines, -$max);
+}
+
+function zapret2_read_log(int $max = 400, string $filter = '', string $path = ZAPRET2_LOG_FILE): array
+{
+    if (!is_file($path)) {
+        return [];
+    }
+    $fh = fopen($path, 'rb');
+    if ($fh === false) {
+        return [];
+    }
+    $size = filesize($path);
+    if ($size !== false && $size > 524288) {
+        fseek($fh, -524288, SEEK_END);
+        fgets($fh);
+    }
+    $lines = [];
+    while (($line = fgets($fh)) !== false) {
+        $line = rtrim($line, "\r\n");
+        if ($line === '') {
+            continue;
+        }
+        if ($filter !== '' && stripos($line, $filter) === false) {
+            continue;
+        }
+        $lines[] = $line;
+    }
+    fclose($fh);
+
+    return array_slice($lines, -$max);
+}
+
+function zapret2_display_tabs(string $active): void
+{
+    $tabs = [
+        [gettext('Settings'), $active === 'settings', '/zapret2/zapret2.php'],
+        [gettext('Lists'), $active === 'lists', '/zapret2/zapret2_lists.php'],
+        [gettext('Steer'), $active === 'steer', '/zapret2/zapret2_steer.php'],
+        [gettext('Learned'), $active === 'learned', '/zapret2/zapret2_learned.php'],
+        [gettext('Log'), $active === 'log', '/zapret2/zapret2_log.php'],
+    ];
+    display_top_tabs($tabs);
+}
+
+function zapret2_tgproxy_tabs(string $active): void
+{
+    $tabs = [
+        ['Настройки', $active === 'settings', '/zapret2/zapret2_tgproxy.php'],
+        ['Логи', $active === 'log', '/zapret2/zapret2_tgproxy_log.php'],
+        ['Диагностика', $active === 'diag', '/zapret2/zapret2_tgproxy_diag.php'],
+    ];
+    display_top_tabs($tabs);
+}
+
+function zapret2_clear_learned(): bool
+{
+    // The running process keeps the map in memory and would write it back.
+    $wasRunning = zapret2_is_running();
+    if ($wasRunning) {
+        zapret2_stop();
+    }
+    @unlink(ZAPRET2_LEARNED_FILE);
+    @unlink(ZAPRET2_LEARNED_FILE . '.tmp');
+    zapret2_prepare_learn_state();
+    zapret2_log('cleared learned strategies');
+    if ($wasRunning) {
+        return zapret2_start();
+    }
+
+    return true;
+}
+
+function zapret2_gzip_file(string $src, string $dst): bool
+{
+    $input = fopen($src, 'rb');
+    $gz = gzopen($dst, 'wb9');
+    if ($input === false || $gz === false) {
+        if (is_resource($input)) {
+            fclose($input);
+        }
+        if (is_resource($gz)) {
+            gzclose($gz);
+        }
+        return false;
+    }
+    while (!feof($input)) {
+        $chunk = fread($input, 65536);
+        if ($chunk === false || $chunk === '') {
+            break;
+        }
+        gzwrite($gz, $chunk);
+    }
+    fclose($input);
+    gzclose($gz);
+    return true;
+}
+
+function zapret2_rotate_log(string $path, int $maxBytes = 1048576, int $keep = 5, bool $keepInode = false): void
+{
+    if (!is_file($path) || filesize($path) < $maxBytes || $keep < 1) {
+        return;
+    }
+    $oldest = $path . '.bak.' . $keep . '.gz';
+    if (is_file($oldest)) {
+        unlink($oldest);
+    }
+    for ($index = $keep - 1; $index >= 1; $index--) {
+        $src = $path . '.bak.' . $index . '.gz';
+        if (is_file($src)) {
+            rename($src, $path . '.bak.' . ($index + 1) . '.gz');
+        }
+    }
+    $archive = $path . '.bak.1.gz';
+    if ($keepInode) {
+        // dvtws2 keeps this file open with O_APPEND. The inode has to stay;
+        // a rename would leave that process writing into the archive forever.
+        $raw = $path . '.bak.1.tmp';
+        if (!copy($path, $raw)) {
+            return;
+        }
+        if (!zapret2_gzip_file($raw, $archive)) {
+            return;
+        }
+        unlink($raw);
+        $live = fopen($path, 'c+');
+        if ($live === false) {
+            return;
+        }
+        ftruncate($live, 0);
+        fclose($live);
+        return;
+    }
+    $raw = $path . '.bak.1';
+    if (!rename($path, $raw)) {
+        return;
+    }
+    if (zapret2_gzip_file($raw, $archive)) {
+        unlink($raw);
+    }
+}
+
 function zapret2_log(string $msg): void
 {
+    zapret2_rotate_log(ZAPRET2_LOG_FILE, 1048576, 5, true);
     $line = '[' . date('Y-m-d H:i:s') . '] [zapret2] ' . $msg . "\n";
     file_put_contents(ZAPRET2_LOG_FILE, $line, FILE_APPEND);
+}
+
+function zapret2_steer_log(string $msg): void
+{
+    zapret2_rotate_log(ZAPRET2_STEER_LOG, 1048576, 5, true);
+    $line = '[' . date('Y-m-d H:i:s') . '] [steer] ' . $msg . "\n";
+    file_put_contents(ZAPRET2_STEER_LOG, $line, FILE_APPEND);
 }
 
 // ---------------------------------------------------------------------------
 // rc.conf.local management
 // ---------------------------------------------------------------------------
 
-function zapret2_set_rcconf(bool $enable): void
+function zapret2_set_rcconf(bool $enable, string $key = 'zapret2_enable'): void
 {
     $rcconf = '/etc/rc.conf.local';
-    $key    = 'zapret2_enable';
     $val    = $enable ? 'YES' : 'NO';
 
     $lines = file_exists($rcconf) ? file($rcconf, FILE_IGNORE_NEW_LINES) : [];
@@ -694,6 +1675,7 @@ function zapret2_install(): void
 
 function zapret2_deinstall(): void
 {
+    zapret2_steer_deinstall(true);
     zapret2_stop();
     zapret2_set_rcconf(false);
     zapret2_log('package deinstalled');
@@ -712,6 +1694,7 @@ function zapret2_resync(): void
         zapret2_stop();
     }
 
+    zapret2_tgproxy_apply();
     zapret2_log('resync: enabled=' . ($enabled ? 'yes' : 'no'));
 }
 
@@ -743,8 +1726,31 @@ define('ZAPRET2_PING_TARGETS', serialize([
     'Quad9DNS9999'      => '9.9.9.9',
 ]));
 
-// DPI suite URL — fetched at test time from hyperion-cs project
+// DPI suite URL — used only if the bundled copy is missing.
 define('ZAPRET2_DPI_SUITE_URL', 'https://hyperion-cs.github.io/dpi-checkers/ru/tcp-16-20/suite.v2.json');
+define('ZAPRET2_DPI_SUITE_FILE', '/usr/local/share/zapret2/dpi-suite.json');
+
+/**
+ * Host list for the DPI test. The bundled file is used first: downloading it
+ * while a profile is active sends that request through dvtws2, and a broken
+ * strategy makes every profile look like "Failed to fetch DPI suite".
+ */
+function zapret2_load_dpi_suite(): array
+{
+    $raw = '';
+    if (is_readable(ZAPRET2_DPI_SUITE_FILE)) {
+        $raw = (string) file_get_contents(ZAPRET2_DPI_SUITE_FILE);
+    }
+    if ($raw === '') {
+        $ctx = stream_context_create([
+            'http' => ['timeout' => 8],
+            'ssl'  => ['verify_peer' => true, 'verify_peer_name' => true],
+        ]);
+        $raw = (string) @file_get_contents(ZAPRET2_DPI_SUITE_URL, false, $ctx);
+    }
+    $suite = json_decode($raw, true);
+    return is_array($suite) ? $suite : [];
+}
 
 function zapret2_test_profile(string $profile, array $cfg, string $testMode): array
 {
@@ -856,15 +1862,9 @@ function zapret2_ping_check(string $host): array
 
 function zapret2_run_dpi_test(): array
 {
-    // Fetch test suite from hyperion-cs
-    $suiteJson = @file_get_contents(ZAPRET2_DPI_SUITE_URL);
-    if ($suiteJson === false) {
-        return ['error' => 'Failed to fetch DPI suite from ' . ZAPRET2_DPI_SUITE_URL];
-    }
-
-    $suite = json_decode($suiteJson, true);
-    if (!is_array($suite)) {
-        return ['error' => 'Invalid DPI suite JSON'];
+    $suite = zapret2_load_dpi_suite();
+    if ($suite === []) {
+        return ['error' => 'DPI suite is missing'];
     }
 
     // Write 64KB random payload to temp file
@@ -931,6 +1931,2447 @@ function zapret2_run_dpi_test(): array
 }
 
 // ---------------------------------------------------------------------------
+// Telegram MTProxy (ZapretGUI telegram_proxy, headless)
+// ---------------------------------------------------------------------------
+
+define('ZAPRET2_TGPROXY_PORT', 1353);
+define('ZAPRET2_TGPROXY_SECRET', '/usr/local/etc/zapret2/tgproxy.secret');
+define('ZAPRET2_TGPROXY_JSON', '/usr/local/etc/zapret2/tgproxy.json');
+define('ZAPRET2_TGPROXY_PID', '/var/run/zapret2-tgproxy.pid');
+define('ZAPRET2_TGPROXY_LOG', '/var/log/zapret2-tgproxy.log');
+define('ZAPRET2_TGPROXY_RC', '/usr/local/etc/rc.d/zapret2_tgproxy');
+define('ZAPRET2_TGPROXY_REV', '/usr/local/share/zapret2/tgproxy-src/REVISION');
+define('ZAPRET2_TGPROXY_MARK', '/usr/local/share/zapret2/tgproxy-src/telegram_proxy/wss_proxy.py');
+define('ZAPRET2_TGPROXY_FETCH', '/usr/local/share/zapret2/tgproxy-fetch.sh');
+define('ZAPRET2_TGPROXY_HOSTS_MARK', '# --- Telegram Proxy (auto-managed by Zapret 2 GUI) ---');
+define('ZAPRET2_TGPROXY_RELAY_IP', '149.154.167.220');
+
+function zapret2_lan_ipv4(): string
+{
+    global $config;
+    $candidates = [];
+    foreach ($config['interfaces'] ?? [] as $name => $iface) {
+        if (!is_array($iface)) {
+            continue;
+        }
+        $ip = $iface['ipaddr'] ?? '';
+        if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+            continue;
+        }
+        if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
+            $candidates[] = [$name === 'lan' ? 0 : 1, str_starts_with($ip, '192.168.') ? 0 : 1, $ip];
+        }
+    }
+    if ($candidates !== []) {
+        usort($candidates, static function (array $a, array $b): int {
+            return $a[0] <=> $b[0] ?: $a[1] <=> $b[1] ?: strcmp($a[2], $b[2]);
+        });
+        return $candidates[0][2];
+    }
+    return '127.0.0.1';
+}
+
+function zapret2_tgproxy_running(): bool
+{
+    if (!is_file(ZAPRET2_TGPROXY_PID)) {
+        return false;
+    }
+    $pid = (int) trim((string) file_get_contents(ZAPRET2_TGPROXY_PID));
+    if ($pid <= 0) {
+        return false;
+    }
+    if (function_exists('posix_kill')) {
+        return posix_kill($pid, 0);
+    }
+    $out = [];
+    $code = 0;
+    exec('/bin/kill -0 ' . $pid . ' 2>/dev/null', $out, $code);
+    return $code === 0;
+}
+
+function zapret2_tgproxy_domain(string $value): string
+{
+    $text = strtolower(trim($value, " \t\r\n."));
+    if ($text === '' || strlen($text) > 253 || !str_contains($text, '.')) {
+        return '';
+    }
+    if (!preg_match('/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/', $text)) {
+        return '';
+    }
+    return $text;
+}
+
+function zapret2_tgproxy_domains(string $raw): array
+{
+    $out = [];
+    foreach (preg_split('/[\r\n,;]+/', $raw) ?: [] as $line) {
+        $domain = zapret2_tgproxy_domain($line);
+        if ($domain !== '' && !in_array($domain, $out, true)) {
+            $out[] = $domain;
+        }
+    }
+    return $out;
+}
+
+function zapret2_tgproxy_dc_overrides(string $raw): array
+{
+    $out = [];
+    foreach (preg_split('/[\r\n]+/', $raw) ?: [] as $line) {
+        $line = trim($line);
+        if ($line === '' || $line[0] === '#') {
+            continue;
+        }
+        if (!preg_match('/^(1|2|3|4|5|203)\s*[:=]\s*(\d{1,3}(?:\.\d{1,3}){3})$/', $line, $m)) {
+            continue;
+        }
+        if (!filter_var($m[2], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+            continue;
+        }
+        $out[$m[1]] = $m[2];
+    }
+    return $out;
+}
+
+function zapret2_tgproxy_view(?array $cfg = null): array
+{
+    if ($cfg === null) {
+        $cfg = zapret2_get_config();
+    }
+    $secret = strtolower(trim((string) ($cfg['tgproxy_secret'] ?? '')));
+    if (!preg_match('/^[0-9a-f]{32}$/', $secret) && is_file(ZAPRET2_TGPROXY_SECRET)) {
+        $secret = strtolower(trim((string) file_get_contents(ZAPRET2_TGPROXY_SECRET)));
+    }
+    if (!preg_match('/^[0-9a-f]{32}$/', $secret)) {
+        $secret = '';
+    }
+    $pool = (int) ($cfg['tgproxy_pool_size'] ?? 4);
+    if ($pool < 0 || $pool > 32) {
+        $pool = 4;
+    }
+    $buffer = (int) ($cfg['tgproxy_buffer_kb'] ?? 256);
+    if ($buffer < 4 || $buffer > 4096) {
+        $buffer = 256;
+    }
+    $upstreamPort = (int) ($cfg['tgproxy_upstream_port'] ?? 1080);
+    if ($upstreamPort < 1 || $upstreamPort > 65535) {
+        $upstreamPort = 1080;
+    }
+    $dc = zapret2_tgproxy_dc_overrides((string) ($cfg['tgproxy_dc_ip'] ?? ''));
+
+    return [
+        'enabled'            => ($cfg['tgproxy_enabled'] ?? '') === 'on',
+        'host'               => ($cfg['tgproxy_host'] ?? '0.0.0.0') === '127.0.0.1' ? '127.0.0.1' : '0.0.0.0',
+        'port'               => zapret2_tgproxy_port($cfg),
+        'mode'               => ($cfg['tgproxy_mode'] ?? 'mtproxy') === 'socks5' ? 'socks5' : 'mtproxy',
+        'secret'             => $secret,
+        'fake_tls_domain'    => zapret2_tgproxy_domain((string) ($cfg['tgproxy_fake_tls_domain'] ?? '')),
+        'proxy_protocol'     => ($cfg['tgproxy_proxy_protocol'] ?? '') === 'on',
+        'pool_size'          => $pool,
+        'buffer_kb'          => $buffer,
+        'upstream_enabled'   => ($cfg['tgproxy_upstream_enabled'] ?? '') === 'on',
+        'upstream_mode'      => ($cfg['tgproxy_upstream_mode'] ?? 'fallback') === 'always' ? 'always' : 'fallback',
+        'upstream_host'      => trim((string) ($cfg['tgproxy_upstream_host'] ?? '')),
+        'upstream_port'      => $upstreamPort,
+        'upstream_user'      => (string) ($cfg['tgproxy_upstream_user'] ?? ''),
+        'upstream_pass'      => (string) ($cfg['tgproxy_upstream_pass'] ?? ''),
+        'upstream_udp'       => ($cfg['tgproxy_upstream_udp'] ?? '') === 'on',
+        'cf_enabled'         => ($cfg['tgproxy_cf_enabled'] ?? '') === 'on',
+        'cf_domains'         => zapret2_tgproxy_domains((string) ($cfg['tgproxy_cf_domains'] ?? '')),
+        'cf_domains_text'    => (string) ($cfg['tgproxy_cf_domains'] ?? ''),
+        'cf_worker_enabled'  => ($cfg['tgproxy_cf_worker_enabled'] ?? '') === 'on',
+        'cf_worker_domains'  => zapret2_tgproxy_domains((string) ($cfg['tgproxy_cf_worker_domains'] ?? '')),
+        'cf_worker_text'     => (string) ($cfg['tgproxy_cf_worker_domains'] ?? ''),
+        'dc_overrides'       => $dc,
+        'dc_text'            => (string) ($cfg['tgproxy_dc_ip'] ?? ''),
+    ];
+}
+
+function zapret2_tgproxy_config_from_post(array $base): array
+{
+    $port = (int) ($_POST['tgproxy_port'] ?? ZAPRET2_TGPROXY_PORT);
+    if ($port < 1 || $port > 65535) {
+        $port = ZAPRET2_TGPROXY_PORT;
+    }
+    $pool = (int) ($_POST['tgproxy_pool_size'] ?? 4);
+    if ($pool < 0 || $pool > 32) {
+        $pool = 4;
+    }
+    $buffer = (int) ($_POST['tgproxy_buffer_kb'] ?? 256);
+    if ($buffer < 4 || $buffer > 4096) {
+        $buffer = 256;
+    }
+    $upstreamPort = (int) ($_POST['tgproxy_upstream_port'] ?? 1080);
+    if ($upstreamPort < 1 || $upstreamPort > 65535) {
+        $upstreamPort = 1080;
+    }
+    $secret = strtolower(trim((string) ($_POST['tgproxy_secret'] ?? '')));
+    $dc = zapret2_tgproxy_dc_overrides((string) ($_POST['tgproxy_dc_ip'] ?? ''));
+    $dcText = [];
+    foreach ($dc as $id => $ip) {
+        $dcText[] = $id . ':' . $ip;
+    }
+    $upstreamHost = trim((string) ($_POST['tgproxy_upstream_host'] ?? ''));
+    if (strlen($upstreamHost) > 253 || preg_match('/\s/', $upstreamHost)) {
+        $upstreamHost = '';
+    }
+
+    $base['tgproxy_enabled'] = !empty($_POST['tgproxy_enabled']) ? 'on' : '';
+    $base['tgproxy_host'] = ($_POST['tgproxy_host'] ?? '') === '127.0.0.1' ? '127.0.0.1' : '0.0.0.0';
+    $base['tgproxy_port'] = $port;
+    $base['tgproxy_mode'] = ($_POST['tgproxy_mode'] ?? '') === 'socks5' ? 'socks5' : 'mtproxy';
+    $base['tgproxy_secret'] = preg_match('/^[0-9a-f]{32}$/', $secret) ? $secret : (string) ($base['tgproxy_secret'] ?? '');
+    $base['tgproxy_fake_tls_domain'] = zapret2_tgproxy_domain((string) ($_POST['tgproxy_fake_tls_domain'] ?? ''));
+    $base['tgproxy_proxy_protocol'] = !empty($_POST['tgproxy_proxy_protocol']) ? 'on' : '';
+    $base['tgproxy_pool_size'] = $pool;
+    $base['tgproxy_buffer_kb'] = $buffer;
+    $base['tgproxy_upstream_enabled'] = !empty($_POST['tgproxy_upstream_enabled']) ? 'on' : '';
+    $base['tgproxy_upstream_mode'] = ($_POST['tgproxy_upstream_mode'] ?? '') === 'always' ? 'always' : 'fallback';
+    $base['tgproxy_upstream_host'] = $upstreamHost;
+    $base['tgproxy_upstream_port'] = $upstreamPort;
+    $base['tgproxy_upstream_user'] = trim((string) ($_POST['tgproxy_upstream_user'] ?? ''));
+    $base['tgproxy_upstream_pass'] = (string) ($_POST['tgproxy_upstream_pass'] ?? '');
+    $base['tgproxy_upstream_udp'] = !empty($_POST['tgproxy_upstream_udp']) ? 'on' : '';
+    $base['tgproxy_cf_enabled'] = !empty($_POST['tgproxy_cf_enabled']) ? 'on' : '';
+    $base['tgproxy_cf_domains'] = implode("\n", zapret2_tgproxy_domains((string) ($_POST['tgproxy_cf_domains'] ?? '')));
+    $base['tgproxy_cf_worker_enabled'] = !empty($_POST['tgproxy_cf_worker_enabled']) ? 'on' : '';
+    $base['tgproxy_cf_worker_domains'] = implode("\n", zapret2_tgproxy_domains((string) ($_POST['tgproxy_cf_worker_domains'] ?? '')));
+    $base['tgproxy_dc_ip'] = implode("\n", $dcText);
+    return $base;
+}
+
+function zapret2_tgproxy_link(array $view, string $server): string
+{
+    if ($view['mode'] === 'socks5') {
+        return 'tg://socks?server=' . rawurlencode($server) . '&port=' . $view['port'];
+    }
+    if (!preg_match('/^[0-9a-f]{32}$/', $view['secret'])) {
+        return '';
+    }
+    $secret = 'dd' . $view['secret'];
+    if ($view['fake_tls_domain'] !== '') {
+        $secret = 'ee' . $view['secret'] . bin2hex($view['fake_tls_domain']);
+    }
+    return 'tg://proxy?server=' . rawurlencode($server) . '&port=' . $view['port'] . '&secret=' . $secret;
+}
+
+function zapret2_tgproxy_info(): array
+{
+    $view   = zapret2_tgproxy_view();
+    $lan    = zapret2_lan_ipv4();
+    $server = $view['host'] === '127.0.0.1' ? '127.0.0.1' : $lan;
+
+    return [
+        'running'    => zapret2_tgproxy_running(),
+        'ip'         => $server,
+        'lan_ip'     => $lan,
+        'host'       => $view['host'],
+        'port'       => $view['port'],
+        'mode'       => $view['mode'],
+        'link'       => zapret2_tgproxy_link($view, $server),
+        'local_link' => zapret2_tgproxy_link($view, '127.0.0.1'),
+        'view'       => $view,
+    ];
+}
+
+function zapret2_tgproxy_host_domains(): array
+{
+    return [
+        'zws4.web.telegram.org', 'vesta.web.telegram.org', 'core.telegram.org', 'my.telegram.org',
+        'oauth.telegram.org', 'vesta-1.web.telegram.org', 'venus-1.web.telegram.org', 'telegram.me',
+        'telegram.dog', 'telegram.space', 'telesco.pe', 'cdn.telesco.pe', 'cdn1.telesco.pe',
+        'cdn2.telesco.pe', 'cdn3.telesco.pe', 'cdn4.telesco.pe', 'cdn5.telesco.pe', 'cdn6.telesco.pe',
+        'tg.dev', 'oauth.tg.dev', 'telegram.org', 'desktop.telegram.org', 'macos.telegram.org',
+        't.me', 'api.telegram.org', 'td.telegram.org', 'venus.web.telegram.org', 'web.telegram.org',
+        'kws2-1.web.telegram.org', 'kws2.web.telegram.org', 'kws4-1.web.telegram.org', 'kws4.web.telegram.org',
+        'zws2-1.web.telegram.org', 'zws2.web.telegram.org', 'zws4-1.web.telegram.org',
+    ];
+}
+
+function zapret2_tgproxy_hosts_status(): array
+{
+    $text = is_file('/etc/hosts') ? (string) file_get_contents('/etc/hosts') : '';
+    $present = 0;
+    $inBlock = false;
+    foreach (preg_split('/\r\n|\n|\r/', $text) ?: [] as $line) {
+        if (trim($line) === ZAPRET2_TGPROXY_HOSTS_MARK) {
+            $inBlock = true;
+            continue;
+        }
+        if (!$inBlock) {
+            continue;
+        }
+        if (str_starts_with($line, ZAPRET2_TGPROXY_RELAY_IP . ' ')) {
+            $present++;
+            continue;
+        }
+        if (trim($line) !== '') {
+            break;
+        }
+    }
+    return ['present' => $present, 'total' => count(zapret2_tgproxy_host_domains())];
+}
+
+function zapret2_tgproxy_hosts_write(bool $add): bool
+{
+    $path = '/etc/hosts';
+    $text = is_file($path) ? (string) file_get_contents($path) : '';
+    $kept = [];
+    $skip = false;
+    foreach (preg_split('/\r\n|\n|\r/', $text) ?: [] as $line) {
+        if (trim($line) === ZAPRET2_TGPROXY_HOSTS_MARK) {
+            $skip = true;
+            continue;
+        }
+        if ($skip) {
+            if (str_starts_with($line, ZAPRET2_TGPROXY_RELAY_IP . ' ') || trim($line) === '') {
+                continue;
+            }
+            $skip = false;
+        }
+        $kept[] = $line;
+    }
+    while ($kept !== [] && trim($kept[array_key_last($kept)]) === '') {
+        array_pop($kept);
+    }
+    if ($add) {
+        if ($kept !== []) {
+            $kept[] = '';
+        }
+        $kept[] = ZAPRET2_TGPROXY_HOSTS_MARK;
+        foreach (zapret2_tgproxy_host_domains() as $domain) {
+            $kept[] = ZAPRET2_TGPROXY_RELAY_IP . ' ' . $domain;
+        }
+    }
+    $body = implode("\n", $kept);
+    if ($body !== '') {
+        $body .= "\n";
+    }
+    return file_put_contents($path, $body) !== false;
+}
+
+function zapret2_tgproxy_nginx_config(string $domain, int $port): string
+{
+    $domain = zapret2_tgproxy_domain($domain);
+    if ($domain === '') {
+        $domain = 'front.example.com';
+    }
+    if ($port < 1 || $port > 65535) {
+        $port = ZAPRET2_TGPROXY_PORT;
+    }
+    return "upstream mtproxy {\n"
+        . "    server 127.0.0.1:{$port};\n"
+        . "}\n\n"
+        . "map \$ssl_preread_server_name \$sni_name {\n"
+        . "    hostnames;\n"
+        . "    {$domain} mtproxy;\n"
+        . "}\n\n"
+        . "server {\n"
+        . "    listen 443;\n"
+        . "    proxy_protocol on;\n"
+        . "    set_real_ip_from unix:;\n"
+        . "    proxy_pass \$sni_name;\n"
+        . "    ssl_preread on;\n"
+        . "}\n";
+}
+
+function zapret2_tgproxy_probe(string $ip, int $port, float $timeout = 2.0): array
+{
+    $errno = 0;
+    $error = '';
+    $started = microtime(true);
+    $socket = @fsockopen($ip, $port, $errno, $error, $timeout);
+    $ms = (int) round((microtime(true) - $started) * 1000);
+    if (!is_resource($socket)) {
+        return ['ok' => false, 'ms' => $ms, 'error' => $error !== '' ? $error : ('errno ' . $errno)];
+    }
+    fclose($socket);
+    return ['ok' => true, 'ms' => $ms, 'error' => ''];
+}
+
+function zapret2_tgproxy_diagnose(): array
+{
+    $view = zapret2_tgproxy_view();
+    $lines = [];
+    $lines[] = 'Прокси: ' . (zapret2_tgproxy_running() ? 'работает' : 'остановлен')
+        . ', ' . $view['host'] . ':' . $view['port']
+        . ', режим ' . ($view['mode'] === 'mtproxy' ? 'MTProxy' : 'SOCKS5');
+    $local = zapret2_tgproxy_probe('127.0.0.1', $view['port'], 1.5);
+    $lines[] = 'Локальный порт 127.0.0.1:' . $view['port'] . ': '
+        . ($local['ok'] ? ('OK (' . $local['ms'] . ' ms)') : ('нет ответа (' . $local['error'] . ')'));
+    $lines[] = '';
+    $lines[] = 'Доступность адресов Telegram (TCP 443):';
+    $targets = [
+        '149.154.167.220' => 'WSS relay',
+        '149.154.167.50'  => 'DC2',
+        '149.154.167.91'  => 'DC4',
+        '149.154.175.53'  => 'DC1',
+        '91.108.56.134'   => 'DC5',
+        '91.105.192.100'  => 'DC203',
+    ];
+    $reachable = 0;
+    foreach ($targets as $ip => $label) {
+        $probe = zapret2_tgproxy_probe($ip, 443, 2.0);
+        if ($probe['ok']) {
+            $reachable++;
+            $lines[] = '  ' . $ip . ' (' . $label . '): TCP OK (' . $probe['ms'] . ' ms)';
+        } else {
+            $lines[] = '  ' . $ip . ' (' . $label . '): TIMEOUT (' . $probe['ms'] . ' ms)';
+        }
+    }
+    if ($reachable === 0) {
+        $lines[] = '  Ни один адрес не ответил. Прокси пойдёт через Cloudflare и WSS-фронты.';
+    }
+    return $lines;
+}
+
+function zapret2_tgproxy_port(?array $cfg = null): int
+{
+    if ($cfg === null) {
+        $cfg = zapret2_get_config();
+    }
+    $port = (int) ($cfg['tgproxy_port'] ?? ZAPRET2_TGPROXY_PORT);
+    if ($port < 1 || $port > 65535) {
+        return ZAPRET2_TGPROXY_PORT;
+    }
+    return $port;
+}
+
+function zapret2_tgproxy_write_port(?array $cfg = null): void
+{
+    zapret2_tgproxy_write_runtime($cfg);
+}
+
+function zapret2_tgproxy_write_runtime(?array $cfg = null): void
+{
+    if ($cfg === null) {
+        $cfg = zapret2_get_config();
+    }
+    $view = zapret2_tgproxy_view($cfg);
+    if ($view['secret'] === '' && $view['mode'] === 'mtproxy') {
+        $view['secret'] = bin2hex(random_bytes(16));
+        $cfg['tgproxy_secret'] = $view['secret'];
+        zapret2_save_config($cfg);
+    }
+    $document = [
+        'host'            => $view['host'],
+        'port'            => $view['port'],
+        'mode'            => $view['mode'],
+        'secret'          => $view['secret'],
+        'fake_tls_domain' => $view['fake_tls_domain'],
+        'proxy_protocol'  => $view['proxy_protocol'],
+        'pool_size'       => $view['pool_size'],
+        'buffer_kb'       => $view['buffer_kb'],
+        'upstream'        => $view['upstream_enabled'] && $view['upstream_host'] !== '' ? [
+            'host'        => $view['upstream_host'],
+            'port'        => $view['upstream_port'],
+            'username'    => $view['upstream_user'],
+            'password'    => $view['upstream_pass'],
+            'mode'        => $view['upstream_mode'],
+            'udp_enabled' => $view['upstream_udp'],
+        ] : null,
+        'cloudflare'      => [
+            'enabled'        => $view['cf_enabled'],
+            'domains'        => $view['cf_domains'],
+            'worker_enabled' => $view['cf_worker_enabled'],
+            'worker_domains' => $view['cf_worker_domains'],
+        ],
+        'dc_overrides'    => $view['dc_overrides'],
+    ];
+    file_put_contents(ZAPRET2_TGPROXY_JSON, json_encode($document, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+    chmod(ZAPRET2_TGPROXY_JSON, 0600);
+    if ($view['secret'] !== '') {
+        file_put_contents(ZAPRET2_TGPROXY_SECRET, $view['secret'] . "\n");
+        chmod(ZAPRET2_TGPROXY_SECRET, 0600);
+    }
+    file_put_contents('/usr/local/etc/zapret2/tgproxy.port', (string) $view['port'] . "\n");
+    chmod('/usr/local/etc/zapret2/tgproxy.port', 0644);
+}
+
+function zapret2_tgproxy_rc(string $action): bool
+{
+    if (!in_array($action, ['onestart', 'onestop', 'onerestart'], true)) {
+        return false;
+    }
+    if (!is_file(ZAPRET2_TGPROXY_RC)) {
+        zapret2_log('tgproxy rc script missing');
+        return false;
+    }
+    zapret2_tgproxy_write_port();
+    $out  = [];
+    $code = 0;
+    exec('/bin/sh ' . escapeshellarg(ZAPRET2_TGPROXY_RC) . ' ' . $action . ' 2>&1', $out, $code);
+    zapret2_log('tgproxy ' . $action . ' rc=' . $code . ' ' . implode(' | ', $out));
+    return $code === 0;
+}
+
+function zapret2_tgproxy_apply(): bool
+{
+    $cfg    = zapret2_get_config();
+    $enable = ($cfg['tgproxy_enabled'] ?? '') === 'on';
+    zapret2_set_rcconf($enable, 'zapret2_tgproxy_enable');
+
+    if (!is_file(ZAPRET2_TGPROXY_RC)) {
+        zapret2_log('tgproxy rc script missing');
+        return false;
+    }
+
+    return zapret2_tgproxy_rc($enable ? 'onerestart' : 'onestop');
+}
+
+function zapret2_revision_read(string $path): array
+{
+    $out = [];
+    if (!is_file($path)) {
+        return $out;
+    }
+    foreach (file($path, FILE_IGNORE_NEW_LINES) ?: [] as $line) {
+        $line = trim($line);
+        if ($line === '' || !str_contains($line, ' ')) {
+            continue;
+        }
+        [$key, $value] = explode(' ', $line, 2);
+        if (preg_match('/^[a-z]+$/', $key)) {
+            $out[$key] = $value;
+        }
+    }
+    return $out;
+}
+
+function zapret2_revision_short(string $commit): string
+{
+    if (preg_match('/^[0-9a-f]{7,}$/', $commit)) {
+        return substr($commit, 0, 12);
+    }
+    return '';
+}
+
+function zapret2_tgproxy_sources_info(): array
+{
+    $rev = zapret2_revision_read(ZAPRET2_TGPROXY_REV);
+    return [
+        'present' => is_file(ZAPRET2_TGPROXY_MARK),
+        'commit'  => (string) ($rev['commit'] ?? ''),
+        'date'    => (string) ($rev['date'] ?? ''),
+        'source'  => (string) ($rev['source'] ?? ''),
+    ];
+}
+
+function zapret2_tgproxy_update_sources(): array
+{
+    set_time_limit(120);
+    if (!is_file(ZAPRET2_TGPROXY_FETCH)) {
+        return ['ok' => false, 'message' => 'Не найден скрипт обновления кода прокси.'];
+    }
+    $out = [];
+    $code = 0;
+    exec('/bin/sh ' . escapeshellarg(ZAPRET2_TGPROXY_FETCH) . ' --force 2>&1', $out, $code);
+    $text = trim(implode("\n", $out));
+    zapret2_log('tgproxy update rc=' . $code . ' ' . str_replace("\n", ' | ', $text));
+    if ($code !== 0) {
+        $detail = $text !== '' ? $text : 'скрипт завершился с ошибкой';
+        return ['ok' => false, 'message' => 'Не удалось обновить код прокси. ' . $detail];
+    }
+    $info = zapret2_tgproxy_sources_info();
+    $short = zapret2_revision_short($info['commit']);
+    $which = $short !== '' ? (' до ' . $short) : '';
+    if (zapret2_tgproxy_running()) {
+        $restarted = zapret2_tgproxy_rc('onerestart');
+        if (!$restarted) {
+            return ['ok' => false, 'message' => 'Код прокси обновлён' . $which . ', но перезапуск не выполнился.'];
+        }
+        return ['ok' => true, 'message' => 'Код прокси обновлён' . $which . '. Прокси перезапущен.'];
+    }
+    return ['ok' => true, 'message' => 'Код прокси обновлён' . $which . '. Он подхватится при следующем запуске.'];
+}
+
+function zapret2_orch_strategy_body(string $raw): string
+{
+    $lines = [];
+    foreach (preg_split('/\r\n|\n|\r/', $raw) ?: [] as $line) {
+        $line = trim($line);
+        if (str_starts_with($line, '--lua-desync=')) {
+            $lines[] = $line;
+        }
+    }
+    return implode("\n", $lines);
+}
+
+function zapret2_orch_sources_info(): array
+{
+    $rev = zapret2_revision_read(ZAPRET2_ORCH_REV);
+    $body = is_file(ZAPRET2_ORCH_STRATEGIES)
+        ? zapret2_orch_strategy_body((string) file_get_contents(ZAPRET2_ORCH_STRATEGIES))
+        : '';
+    $count = $body === '' ? 0 : substr_count($body, "\n") + 1;
+    return [
+        'present' => is_file(ZAPRET2_ORCH_STRATEGIES),
+        'commit'  => (string) ($rev['commit'] ?? ''),
+        'date'    => (string) ($rev['date'] ?? ''),
+        'kept'    => (int) ($rev['kept'] ?? $count),
+        'dropped' => (int) ($rev['dropped'] ?? 0),
+        'blobs'   => (int) ($rev['blobs'] ?? 0),
+        'missing' => (int) ($rev['missing'] ?? 0),
+        'source'  => (string) ($rev['source'] ?? ''),
+        'count'   => $count,
+    ];
+}
+
+function zapret2_orch_update(): array
+{
+    set_time_limit(180);
+    if (!is_file(ZAPRET2_ORCH_FETCH)) {
+        return ['ok' => false, 'message' => 'Не найден скрипт обновления стратегий.'];
+    }
+    $before = is_file(ZAPRET2_ORCH_STRATEGIES)
+        ? zapret2_orch_strategy_body((string) file_get_contents(ZAPRET2_ORCH_STRATEGIES))
+        : '';
+    $out = [];
+    $code = 0;
+    exec('/bin/sh ' . escapeshellarg(ZAPRET2_ORCH_FETCH) . ' 2>&1', $out, $code);
+    $text = trim(implode("\n", $out));
+    zapret2_log('orchestrator strategies rc=' . $code . ' ' . str_replace("\n", ' | ', $text));
+    if ($code !== 0) {
+        $detail = $text !== '' ? $text : 'скрипт завершился с ошибкой';
+        return ['ok' => false, 'message' => 'Не удалось обновить стратегии. ' . $detail];
+    }
+    $after = is_file(ZAPRET2_ORCH_STRATEGIES)
+        ? zapret2_orch_strategy_body((string) file_get_contents(ZAPRET2_ORCH_STRATEGIES))
+        : '';
+    $info = zapret2_orch_sources_info();
+    $short = zapret2_revision_short($info['commit']);
+    $which = $short !== '' ? (' до ' . $short) : '';
+    $counts = ' Взято ' . $info['kept'] . ', отброшено ' . $info['dropped'] . ', скачано файлов ' . $info['blobs'] . '.';
+    if ($before === $after) {
+        return ['ok' => true, 'message' => 'Стратегии уже совпадают' . $which . '.' . $counts . ' Обучение сохранено.'];
+    }
+    $reset = '';
+    if (is_file(ZAPRET2_LEARNED_FILE)) {
+        @unlink(ZAPRET2_LEARNED_FILE . '.bak');
+        if (@rename(ZAPRET2_LEARNED_FILE, ZAPRET2_LEARNED_FILE . '.bak')) {
+            $reset = ' Сохранённые стратегии сброшены.';
+        }
+    }
+    $cfg = zapret2_get_config();
+    if (($cfg['profile'] ?? '') === 'fs_orch' && zapret2_is_running()) {
+        if (!zapret2_restart()) {
+            return ['ok' => false, 'message' => 'Стратегии обновлены' . $which . ', но Zapret2 не перезапустился.' . $counts . $reset];
+        }
+        return ['ok' => true, 'message' => 'Стратегии обновлены' . $which . '.' . $counts . ' Zapret2 перезапущен.' . $reset];
+    }
+    return ['ok' => true, 'message' => 'Стратегии обновлены' . $which . '.' . $counts . ' Список подхватится при следующем запуске.' . $reset];
+}
+
+// ---------------------------------------------------------------------------
+// Host lists edited from Services → Zapret2 → Lists
+// ---------------------------------------------------------------------------
+
+function zapret2_list_catalog(): array
+{
+    return [
+        'exclude' => [
+            'file'   => 'list-exclude.txt',
+            'title'  => 'Exclusions',
+            'help'   => 'Zapret does not touch these names. A name covers its subdomains, so sber.ru also covers online.sber.ru.',
+            'update' => true,
+        ],
+        'user' => [
+            'file'   => 'list-user.txt',
+            'title'  => 'My names',
+            'help'   => 'These names take the YouTube strategy in Flowseal and preset profiles. They are also added when a legacy profile is limited to YouTube or Discord. The Orchestrator already handles every name that is not excluded. A name here is handled even when it is also in Exclusions.',
+            'update' => false,
+        ],
+        'google' => [
+            'file'   => 'list-google.txt',
+            'title'  => 'Google',
+            'help'   => 'YouTube and Google names. The YouTube part of a Flowseal or preset profile matches this list.',
+            'update' => false,
+        ],
+        'video' => [
+            'file'   => 'list-googlevideo.txt',
+            'title'  => 'Video CDN',
+            'help'   => 'The Orchestrator uses a fixed strategy for these names before it tries the rotating one. Add a CDN name here when the site opens but the video stalls.',
+            'update' => false,
+        ],
+        'discord' => [
+            'file'   => 'list-discord.txt',
+            'title'  => 'Discord',
+            'help'   => 'Discord names. Voice and video use UDP ports and do not depend on this list.',
+            'update' => false,
+        ],
+    ];
+}
+
+function zapret2_list_token(string $raw): string
+{
+    $raw = strtolower(trim($raw));
+    if ($raw === '' || $raw[0] === '#') {
+        return '';
+    }
+    $raw = preg_replace('#^[a-z][a-z0-9+.-]*://#', '', $raw) ?? $raw;
+    $raw = preg_replace('~[/?#].*$~', '', $raw) ?? $raw;
+    if (str_contains($raw, '@')) {
+        $raw = substr($raw, strrpos($raw, '@') + 1);
+    }
+    $raw = preg_replace('#:\d+$#', '', $raw) ?? $raw;
+    $raw = rtrim($raw, '.');
+    $raw = ltrim($raw, '*.');
+    if ($raw === '' || strlen($raw) > 253) {
+        return '';
+    }
+    if (preg_match('/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/', $raw)) {
+        foreach (explode('.', $raw) as $octet) {
+            if ((int) $octet > 255) {
+                return '';
+            }
+        }
+        return $raw;
+    }
+    if (!preg_match('/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/', $raw)) {
+        return '';
+    }
+    return $raw;
+}
+
+/**
+ * @return array{lines:array<int,string>,domains:array<int,string>,skipped:int}
+ */
+function zapret2_list_parse(string $raw): array
+{
+    $lines = [];
+    $domains = [];
+    $seen = [];
+    $skipped = 0;
+    $blank = false;
+    foreach (preg_split('/\r\n|\n|\r/', $raw) ?: [] as $line) {
+        $trim = trim($line);
+        if ($trim === '') {
+            $blank = true;
+            continue;
+        }
+        if ($trim[0] === '#') {
+            if ($blank && $lines !== []) {
+                $lines[] = '';
+            }
+            $blank = false;
+            $lines[] = $trim;
+            continue;
+        }
+        foreach (preg_split('/[\s,;]+/', $trim) ?: [] as $token) {
+            if ($token === '' || $token[0] === '#') {
+                continue;
+            }
+            $domain = zapret2_list_token($token);
+            if ($domain === '') {
+                $skipped++;
+                continue;
+            }
+            if (isset($seen[$domain])) {
+                continue;
+            }
+            $seen[$domain] = true;
+            $domains[] = $domain;
+            if ($blank && $lines !== []) {
+                $lines[] = '';
+            }
+            $blank = false;
+            $lines[] = $domain;
+        }
+    }
+    return ['lines' => $lines, 'domains' => $domains, 'skipped' => $skipped];
+}
+
+function zapret2_list_path(string $id): string
+{
+    $file = zapret2_list_catalog()[$id]['file'] ?? '';
+    if ($file === '') {
+        return '';
+    }
+    return ZAPRET2_LIST_DIR . '/' . $file;
+}
+
+function zapret2_list_ensure(string $id): void
+{
+    $path = zapret2_list_path($id);
+    if ($path === '' || is_file($path)) {
+        return;
+    }
+    if (!is_dir(ZAPRET2_LIST_DIR)) {
+        mkdir(ZAPRET2_LIST_DIR, 0755, true);
+    }
+    $stock = ZAPRET2_LIST_STOCK . '/' . basename($path);
+    if (is_file($stock)) {
+        copy($stock, $path);
+        chmod($path, 0644);
+        return;
+    }
+    $seed = $id === 'user' ? "# Extra names, one per line.\n" : '';
+    file_put_contents($path, $seed);
+    chmod($path, 0644);
+}
+
+function zapret2_list_read(string $id): string
+{
+    zapret2_list_ensure($id);
+    $path = zapret2_list_path($id);
+    if ($path === '' || !is_file($path)) {
+        return '';
+    }
+    return (string) file_get_contents($path);
+}
+
+function zapret2_list_domains_in(string $file): array
+{
+    $path = ZAPRET2_LIST_DIR . '/' . $file;
+    if (!preg_match('/^list-[a-z0-9]+\.txt$/', $file) || !is_file($path)) {
+        return [];
+    }
+    return zapret2_list_parse((string) file_get_contents($path))['domains'];
+}
+
+function zapret2_list_count(string $file): int
+{
+    return count(zapret2_list_domains_in($file));
+}
+
+function zapret2_list_group(array $files): array
+{
+    $args = [];
+    foreach ($files as $file) {
+        if (!preg_match('/^list-[a-z0-9]+\.txt$/', $file)) {
+            continue;
+        }
+        if ($file === 'list-user.txt' && zapret2_list_count($file) === 0) {
+            continue;
+        }
+        $args[] = zapret2_list_arg('--hostlist', $file);
+    }
+    return $args;
+}
+
+/**
+ * @return array{valid:bool,exact:string,parent:string}
+ */
+function zapret2_list_find(array $domains, string $query): array
+{
+    $token = zapret2_list_token($query);
+    if ($token === '') {
+        return ['valid' => false, 'exact' => '', 'parent' => ''];
+    }
+    $parent = '';
+    foreach ($domains as $domain) {
+        if ($domain === $token) {
+            return ['valid' => true, 'exact' => $domain, 'parent' => ''];
+        }
+        if ($parent === '' && str_ends_with($token, '.' . $domain)) {
+            $parent = $domain;
+        }
+    }
+    return ['valid' => true, 'exact' => '', 'parent' => $parent];
+}
+
+function zapret2_list_store(string $id, array $lines): bool
+{
+    $path = zapret2_list_path($id);
+    if ($path === '') {
+        return false;
+    }
+    if (!is_dir(ZAPRET2_LIST_DIR) && !mkdir(ZAPRET2_LIST_DIR, 0755, true)) {
+        return false;
+    }
+    $text = implode("\n", $lines);
+    if ($text === '' || !str_ends_with($text, "\n")) {
+        $text .= "\n";
+    }
+    $tmp = $path . '.tmp';
+    if (file_put_contents($tmp, $text) === false) {
+        return false;
+    }
+    chmod($tmp, 0644);
+    return rename($tmp, $path);
+}
+
+function zapret2_list_keep_read(): array
+{
+    if (!is_file(ZAPRET2_LIST_KEEP)) {
+        return [];
+    }
+    return zapret2_list_parse((string) file_get_contents(ZAPRET2_LIST_KEEP))['domains'];
+}
+
+function zapret2_list_keep_write(array $domains): void
+{
+    $dir = dirname(ZAPRET2_LIST_KEEP);
+    if (!is_dir($dir)) {
+        mkdir($dir, 0755, true);
+    }
+    $text = $domains === [] ? '' : implode("\n", $domains) . "\n";
+    file_put_contents(ZAPRET2_LIST_KEEP, $text);
+    chmod(ZAPRET2_LIST_KEEP, 0644);
+}
+
+function zapret2_list_reload(): array
+{
+    if (!zapret2_is_running()) {
+        return ['ok' => true, 'restarted' => false];
+    }
+    return ['ok' => zapret2_restart(), 'restarted' => true];
+}
+
+function zapret2_list_reload_note(array $reload): string
+{
+    if (!$reload['restarted']) {
+        return gettext('Zapret2 is stopped, so this applies on the next start.');
+    }
+    if (!$reload['ok']) {
+        return gettext('The list was saved, but Zapret2 did not restart.');
+    }
+    return gettext('Zapret2 restarted and is using the new list.');
+}
+
+function zapret2_list_fail(string $message): array
+{
+    return ['ok' => false, 'message' => $message];
+}
+
+function zapret2_list_done(string $message, array $reload): array
+{
+    $text = $message . ' ' . zapret2_list_reload_note($reload);
+    $steer = zapret2_steer_refresh_if_enabled();
+    if (is_array($steer) && ($steer['message'] ?? '') !== '') {
+        $text .= ' ' . $steer['message'];
+    }
+    return [
+        'ok'      => $reload['ok'],
+        'message' => $text,
+    ];
+}
+
+function zapret2_list_save_text(string $id, string $raw): array
+{
+    if (!isset(zapret2_list_catalog()[$id])) {
+        return zapret2_list_fail(gettext('Unknown list.'));
+    }
+    $parsed = zapret2_list_parse($raw);
+    if (count($parsed['domains']) > ZAPRET2_LIST_MAX) {
+        return zapret2_list_fail(gettext('A list can hold at most 5000 names.'));
+    }
+    $before = array_fill_keys(zapret2_list_parse(zapret2_list_read($id))['domains'], true);
+    if (!zapret2_list_store($id, $parsed['lines'])) {
+        return zapret2_list_fail(gettext('Could not write the list.'));
+    }
+    if ($id === 'exclude') {
+        $keep = [];
+        $seen = [];
+        foreach (zapret2_list_keep_read() as $domain) {
+            if (in_array($domain, $parsed['domains'], true) && !isset($seen[$domain])) {
+                $keep[] = $domain;
+                $seen[$domain] = true;
+            }
+        }
+        foreach ($parsed['domains'] as $domain) {
+            if (!isset($before[$domain]) && !isset($seen[$domain])) {
+                $keep[] = $domain;
+                $seen[$domain] = true;
+            }
+        }
+        zapret2_list_keep_write($keep);
+    }
+    zapret2_log('lists: saved ' . $id . ' (' . count($parsed['domains']) . ' names)');
+    $skip = $parsed['skipped'] > 0
+        ? ' ' . sprintf(gettext('%d lines were not names and were dropped.'), $parsed['skipped'])
+        : '';
+    return zapret2_list_done(
+        sprintf(gettext('Saved %d names.'), count($parsed['domains'])) . $skip,
+        zapret2_list_reload()
+    );
+}
+
+function zapret2_list_add(string $id, string $raw): array
+{
+    if (!isset(zapret2_list_catalog()[$id])) {
+        return zapret2_list_fail(gettext('Unknown list.'));
+    }
+    $incoming = zapret2_list_parse($raw);
+    if ($incoming['domains'] === []) {
+        return zapret2_list_fail(gettext('None of those lines are names.'));
+    }
+    $current = zapret2_list_parse(zapret2_list_read($id));
+    $seen = array_fill_keys($current['domains'], true);
+    $added = [];
+    foreach ($incoming['domains'] as $domain) {
+        if (isset($seen[$domain])) {
+            continue;
+        }
+        $seen[$domain] = true;
+        $added[] = $domain;
+    }
+    if (count($current['domains']) + count($added) > ZAPRET2_LIST_MAX) {
+        return zapret2_list_fail(gettext('A list can hold at most 5000 names.'));
+    }
+    if ($added === []) {
+        return ['ok' => true, 'message' => gettext('Those names are already in the list.')];
+    }
+    $lines = $current['lines'];
+    foreach ($added as $domain) {
+        $lines[] = $domain;
+    }
+    if (!zapret2_list_store($id, $lines)) {
+        return zapret2_list_fail(gettext('Could not write the list.'));
+    }
+    if ($id === 'exclude') {
+        $keep = zapret2_list_keep_read();
+        foreach ($added as $domain) {
+            if (!in_array($domain, $keep, true)) {
+                $keep[] = $domain;
+            }
+        }
+        zapret2_list_keep_write($keep);
+    }
+    zapret2_log('lists: added ' . count($added) . ' to ' . $id);
+    return zapret2_list_done(
+        sprintf(gettext('Added %d names.'), count($added)),
+        zapret2_list_reload()
+    );
+}
+
+function zapret2_list_remove(string $id, string $raw): array
+{
+    $token = zapret2_list_token($raw);
+    if ($token === '' || !isset(zapret2_list_catalog()[$id])) {
+        return zapret2_list_fail(gettext('That is not a name from the list.'));
+    }
+    $current = zapret2_list_parse(zapret2_list_read($id));
+    if (!in_array($token, $current['domains'], true)) {
+        return zapret2_list_fail(gettext('That name is not in the list.'));
+    }
+    $lines = [];
+    foreach ($current['lines'] as $line) {
+        if ($line !== $token) {
+            $lines[] = $line;
+        }
+    }
+    if (!zapret2_list_store($id, $lines)) {
+        return zapret2_list_fail(gettext('Could not write the list.'));
+    }
+    if ($id === 'exclude') {
+        $left = array_values(array_filter(
+            $current['domains'],
+            static function (string $domain) use ($token): bool {
+                return $domain !== $token;
+            }
+        ));
+        $keep = [];
+        foreach (zapret2_list_keep_read() as $domain) {
+            if (in_array($domain, $left, true)) {
+                $keep[] = $domain;
+            }
+        }
+        zapret2_list_keep_write($keep);
+    }
+    zapret2_log('lists: removed ' . $token . ' from ' . $id);
+    return zapret2_list_done(
+        sprintf(gettext('Removed %s.'), $token),
+        zapret2_list_reload()
+    );
+}
+
+function zapret2_list_clear(string $id): array
+{
+    if (!isset(zapret2_list_catalog()[$id])) {
+        return zapret2_list_fail(gettext('Unknown list.'));
+    }
+    if (!zapret2_list_store($id, [])) {
+        return zapret2_list_fail(gettext('Could not write the list.'));
+    }
+    if ($id === 'exclude') {
+        zapret2_list_keep_write([]);
+    }
+    zapret2_log('lists: cleared ' . $id);
+    return zapret2_list_done(gettext('List cleared.'), zapret2_list_reload());
+}
+
+function zapret2_list_restore(string $id): array
+{
+    $file = zapret2_list_catalog()[$id]['file'] ?? '';
+    if ($file === '') {
+        return zapret2_list_fail(gettext('Unknown list.'));
+    }
+    $stock = ZAPRET2_LIST_STOCK . '/' . $file;
+    if (!is_file($stock)) {
+        return zapret2_list_fail(gettext('The bundled copy of this list is not installed.'));
+    }
+    $parsed = zapret2_list_parse((string) file_get_contents($stock));
+    if (!zapret2_list_store($id, $parsed['lines'])) {
+        return zapret2_list_fail(gettext('Could not write the list.'));
+    }
+    if ($id === 'exclude') {
+        zapret2_list_keep_write([]);
+    }
+    zapret2_log('lists: restored ' . $id);
+    return zapret2_list_done(gettext('Restored the bundled list.'), zapret2_list_reload());
+}
+
+function zapret2_list_url(string $raw): string
+{
+    $raw = trim($raw);
+    if ($raw === '' || preg_match('/\s/', $raw)) {
+        return '';
+    }
+    if (!preg_match('/^https:\/\/[A-Za-z0-9._~:\/?#\[\]@!$&\'()*+,;=%-]{1,500}$/', $raw)) {
+        return '';
+    }
+    return $raw;
+}
+
+function zapret2_list_update_settings(?array $cfg = null): array
+{
+    if ($cfg === null) {
+        $cfg = zapret2_get_config();
+    }
+    $every = (int) ($cfg['lists_exclude_every'] ?? 0);
+    if (!in_array($every, [0, 24, 168], true)) {
+        $every = 0;
+    }
+    $url = zapret2_list_url((string) ($cfg['lists_exclude_url'] ?? ''));
+    if ($url === '') {
+        $url = ZAPRET2_LIST_EXCLUDE_URL;
+    }
+    return [
+        'every' => $every,
+        'url'   => $url,
+        'lock'  => ($cfg['lists_exclude_lock'] ?? '') === 'on',
+    ];
+}
+
+function zapret2_list_save_schedule(string $urlRaw, int $every, bool $lock): array
+{
+    if (!in_array($every, [0, 24, 168], true)) {
+        $every = 0;
+    }
+    $typed = trim($urlRaw);
+    $url = zapret2_list_url($typed);
+    if ($typed !== '' && $url === '') {
+        return zapret2_list_fail(gettext('The update address must be an https URL.'));
+    }
+    $cfg = zapret2_get_config();
+    $cfg['lists_exclude_every'] = (string) $every;
+    $cfg['lists_exclude_lock'] = $lock ? 'on' : '';
+    $cfg['lists_exclude_url'] = ($url === '' || $url === ZAPRET2_LIST_EXCLUDE_URL) ? '' : $url;
+    zapret2_save_config($cfg);
+    return ['ok' => true, 'message' => gettext('Update settings saved.')];
+}
+
+function zapret2_list_fetch(string $url): array
+{
+    $tmp = tempnam(sys_get_temp_dir(), 'z2list');
+    if ($tmp === false) {
+        return ['ok' => false, 'body' => '', 'message' => gettext('Could not create a temporary file.')];
+    }
+    $curl = is_executable('/usr/local/bin/curl') ? '/usr/local/bin/curl' : 'curl';
+    $cmd = escapeshellarg($curl)
+        . ' --proto =https --proto-redir =https -fsSL --max-time 30 --max-filesize 1048576 -o '
+        . escapeshellarg($tmp) . ' ' . escapeshellarg($url);
+    $out = [];
+    $code = 0;
+    exec($cmd . ' 2>&1', $out, $code);
+    $body = is_file($tmp) ? (string) file_get_contents($tmp) : '';
+    @unlink($tmp);
+    if ($code !== 0 || $body === '') {
+        $detail = trim(implode(' ', $out));
+        $detail = preg_replace('/[^\x20-\x7E]/', '', $detail) ?? '';
+        if (strlen($detail) > 300) {
+            $detail = substr($detail, 0, 300);
+        }
+        return [
+            'ok'      => false,
+            'body'    => '',
+            'message' => gettext('Download failed.') . ($detail !== '' ? ' ' . $detail : ''),
+        ];
+    }
+    return ['ok' => true, 'body' => $body, 'message' => ''];
+}
+
+function zapret2_list_refresh_exclude(bool $force): array
+{
+    $settings = zapret2_list_update_settings();
+    if ($settings['lock']) {
+        return [
+            'ok'      => false,
+            'skipped' => true,
+            'message' => gettext('The exclusion list is locked, so it was not replaced.'),
+        ];
+    }
+    if (!$force) {
+        if ($settings['every'] === 0) {
+            return ['ok' => true, 'skipped' => true, 'message' => 'Exclusion update is off.'];
+        }
+        $age = is_file(ZAPRET2_LIST_STAMP) ? time() - (int) filemtime(ZAPRET2_LIST_STAMP) : PHP_INT_MAX;
+        if ($age < $settings['every'] * 3600) {
+            return ['ok' => true, 'skipped' => true, 'message' => 'Exclusion update is not due yet.'];
+        }
+    }
+    $fetched = zapret2_list_fetch($settings['url']);
+    if (!$fetched['ok']) {
+        zapret2_log('lists: exclude update failed: ' . $fetched['message']);
+        return ['ok' => false, 'skipped' => false, 'message' => $fetched['message']];
+    }
+    $parsed = zapret2_list_parse($fetched['body']);
+    if (count($parsed['domains']) < 30) {
+        zapret2_log('lists: exclude update rejected, ' . count($parsed['domains']) . ' names');
+        return [
+            'ok'      => false,
+            'skipped' => false,
+            'message' => gettext('The downloaded list has fewer than 30 names, so the current list was kept.'),
+        ];
+    }
+    $have = array_fill_keys($parsed['domains'], true);
+    $lines = $parsed['lines'];
+    $kept = 0;
+    foreach (zapret2_list_keep_read() as $domain) {
+        if (isset($have[$domain])) {
+            continue;
+        }
+        $lines[] = $domain;
+        $have[$domain] = true;
+        $kept++;
+    }
+    if (count($have) > ZAPRET2_LIST_MAX) {
+        return [
+            'ok'      => false,
+            'skipped' => false,
+            'message' => gettext('A list can hold at most 5000 names.'),
+        ];
+    }
+    if (!zapret2_list_store('exclude', $lines)) {
+        return ['ok' => false, 'skipped' => false, 'message' => gettext('Could not write the list.')];
+    }
+    $dir = dirname(ZAPRET2_LIST_STAMP);
+    if (!is_dir($dir)) {
+        mkdir($dir, 0755, true);
+    }
+    touch(ZAPRET2_LIST_STAMP);
+    zapret2_log('lists: exclude updated, ' . count($parsed['domains']) . ' downloaded, ' . $kept . ' kept');
+    $done = zapret2_list_done(
+        sprintf(gettext('Exclusion list replaced: %1$d downloaded names, %2$d names kept.'), count($parsed['domains']), $kept),
+        zapret2_list_reload()
+    );
+    $done['skipped'] = false;
+    return $done;
+}
+
+// ---------------------------------------------------------------------------
+// Steer: selected names via an existing gateway, plus an optional WARP tunnel
+// ---------------------------------------------------------------------------
+
+function zapret2_steer_fail(string $message): array
+{
+    zapret2_steer_log('error: ' . $message);
+    return ['ok' => false, 'message' => $message];
+}
+
+function zapret2_steer_ok(string $message): array
+{
+    return ['ok' => true, 'message' => $message];
+}
+
+function zapret2_load_pf(): void
+{
+    foreach ([
+        '/etc/inc/globals.inc',
+        '/etc/inc/config.inc',
+        '/etc/inc/functions.inc',
+        '/etc/inc/util.inc',
+        '/etc/inc/gwlb.inc',
+        '/etc/inc/interfaces.inc',
+        '/etc/inc/filter.inc',
+    ] as $file) {
+        if (is_file($file)) {
+            require_once $file;
+        }
+    }
+}
+
+function zapret2_filter_configure(): void
+{
+    zapret2_load_pf();
+    if (function_exists('filter_configure')) {
+        filter_configure();
+    }
+}
+
+function zapret2_exec(string $cmd): array
+{
+    $out = [];
+    $code = 0;
+    exec($cmd . ' 2>&1', $out, $code);
+    return ['code' => $code, 'out' => implode("\n", $out)];
+}
+
+function zapret2_redact(string $text): string
+{
+    $text = preg_replace('/PrivateKey\s*=\s*\S+/i', 'PrivateKey = [redacted]', $text) ?? $text;
+    $text = preg_replace('/[A-Za-z0-9+\/]{42,44}={0,2}/', '[redacted]', $text) ?? $text;
+    if (strlen($text) > 500) {
+        $text = substr($text, 0, 500);
+    }
+    return trim($text);
+}
+
+function zapret2_is_list(array $node): bool
+{
+    if ($node === []) {
+        return true;
+    }
+    return array_keys($node) === range(0, count($node) - 1);
+}
+
+function zapret2_as_list($node): array
+{
+    if (!is_array($node) || $node === []) {
+        return [];
+    }
+    if (zapret2_is_list($node)) {
+        return $node;
+    }
+    return [$node];
+}
+
+/**
+ * @return array<int, string>
+ */
+function zapret2_steer_selected(?array $cfg = null): array
+{
+    $cfg = $cfg ?? zapret2_get_config();
+    $picked = [];
+    foreach (explode(',', (string) ($cfg['steer_lists'] ?? '')) as $id) {
+        $id = trim($id);
+        if (in_array($id, ZAPRET2_STEER_LISTS, true)) {
+            $picked[] = $id;
+        }
+    }
+    return $picked;
+}
+
+/**
+ * Gateways and gateway groups the floating rule is allowed to name.
+ *
+ * @return array<string, array{label:string, interface:string, address:string, group:bool}>
+ */
+function zapret2_steer_gateway_choices(): array
+{
+    zapret2_load_pf();
+    $choices = [];
+    if (function_exists('return_gateways_array')) {
+        $gateways = return_gateways_array(false, false);
+        if (is_array($gateways)) {
+            foreach ($gateways as $name => $gw) {
+                if (!is_array($gw)) {
+                    continue;
+                }
+                $key = (string) ($gw['name'] ?? $name);
+                if ($key === '' || str_starts_with($key, 'Null')) {
+                    continue;
+                }
+                if (($gw['ipprotocol'] ?? 'inet') !== 'inet') {
+                    continue;
+                }
+                $descr = trim((string) ($gw['descr'] ?? ''));
+                $choices[$key] = [
+                    'label'     => $descr !== '' ? $descr . ' (' . $key . ')' : $key,
+                    'interface' => (string) ($gw['interface'] ?? ''),
+                    'address'   => (string) ($gw['gateway'] ?? ''),
+                    'group'     => false,
+                ];
+            }
+        }
+    }
+    if (function_exists('return_gateway_groups_array')) {
+        $groups = return_gateway_groups_array();
+        if (is_array($groups)) {
+            foreach ($groups as $name => $group) {
+                if (!is_array($group) || !is_string($name) || $name === '') {
+                    continue;
+                }
+                $descr = trim((string) ($group['descr'] ?? ''));
+                $choices[$name] = [
+                    'label'     => ($descr !== '' ? $descr : $name) . ' (' . gettext('group') . ')',
+                    'interface' => '',
+                    'address'   => '',
+                    'group'     => true,
+                ];
+            }
+        }
+    }
+    return $choices;
+}
+
+/**
+ * @return array<int, string>
+ */
+function zapret2_steer_bound_interfaces(string $gateway): array
+{
+    $choices = zapret2_steer_gateway_choices();
+    $bound = [];
+    if (isset($choices[$gateway]) && $choices[$gateway]['interface'] !== '') {
+        $bound[] = $choices[$gateway]['interface'];
+    }
+    if (empty($choices[$gateway]['group']) || !function_exists('return_gateway_groups_array')) {
+        return array_values(array_unique($bound));
+    }
+    $groups = return_gateway_groups_array();
+    if (!isset($groups[$gateway]) || !is_array($groups[$gateway])) {
+        return array_values(array_unique($bound));
+    }
+    foreach ($groups[$gateway] as $member) {
+        if (!is_array($member)) {
+            continue;
+        }
+        $memberName = (string) ($member['gw'] ?? $member['gateway'] ?? '');
+        if ($memberName !== '' && isset($choices[$memberName]['interface']) && $choices[$memberName]['interface'] !== '') {
+            $bound[] = $choices[$memberName]['interface'];
+        }
+    }
+    return array_values(array_unique($bound));
+}
+
+/**
+ * @param array<int, string> $exclude
+ * @return array<int, string>
+ */
+function zapret2_steer_ingress(array $exclude): array
+{
+    global $config;
+    $ingress = [];
+    foreach ($config['interfaces'] ?? [] as $name => $if) {
+        if (!is_string($name) || !is_array($if)) {
+            continue;
+        }
+        if ($name === 'wan' || in_array($name, $exclude, true)) {
+            continue;
+        }
+        if (!isset($if['enable']) || empty($if['if'])) {
+            continue;
+        }
+        $ingress[] = $name;
+    }
+    return $ingress;
+}
+
+/**
+ * @return array<string, true>
+ */
+function zapret2_steer_skip_addresses(string $gateway): array
+{
+    $skip = [];
+    $choices = zapret2_steer_gateway_choices();
+    $names = [$gateway];
+    if (!empty($choices[$gateway]['group']) && function_exists('return_gateway_groups_array')) {
+        $groups = return_gateway_groups_array();
+        foreach ($groups[$gateway] ?? [] as $member) {
+            if (is_array($member)) {
+                $memberName = (string) ($member['gw'] ?? $member['gateway'] ?? '');
+                if ($memberName !== '') {
+                    $names[] = $memberName;
+                }
+            }
+        }
+    }
+    foreach ($names as $name) {
+        $address = $choices[$name]['address'] ?? '';
+        if (filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+            $skip[$address] = true;
+        }
+    }
+    if ($gateway === ZAPRET2_WARP_GW) {
+        $profile = @file_get_contents(ZAPRET2_WARP_DIR . '/wgcf-profile.conf');
+        if (is_string($profile) && preg_match('/^Endpoint\s*=\s*(\S+)/m', $profile, $match)) {
+            $host = preg_replace('/:\d+$/', '', $match[1]) ?? $match[1];
+            $host = trim($host, '[]');
+            if (filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+                $skip[$host] = true;
+            } else {
+                $records = @dns_get_record($host, DNS_A);
+                if (is_array($records)) {
+                    foreach ($records as $record) {
+                        $ip = (string) ($record['ip'] ?? '');
+                        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+                            $skip[$ip] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return $skip;
+}
+
+function zapret2_steer_ip_ok(string $ip, array $skip): bool
+{
+    if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 | FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
+        return false;
+    }
+    return !isset($skip[$ip]);
+}
+
+function zapret2_steer_table_path(): string
+{
+    zapret2_load_pf();
+    if (function_exists('alias_get_path')) {
+        $path = alias_get_path(ZAPRET2_STEER_ALIAS, '.txt');
+        if (is_string($path) && $path !== '') {
+            return $path;
+        }
+    }
+    return ZAPRET2_STEER_TABLE;
+}
+
+function zapret2_steer_write_status(array $status): void
+{
+    $dir = dirname(ZAPRET2_STEER_STATUS);
+    if (!is_dir($dir)) {
+        mkdir($dir, 0755, true);
+    }
+    file_put_contents(ZAPRET2_STEER_STATUS, json_encode($status));
+    chmod(ZAPRET2_STEER_STATUS, 0644);
+}
+
+function zapret2_steer_read_status(): array
+{
+    if (!is_file(ZAPRET2_STEER_STATUS)) {
+        return [];
+    }
+    $decoded = json_decode((string) file_get_contents(ZAPRET2_STEER_STATUS), true);
+    return is_array($decoded) ? $decoded : [];
+}
+
+function zapret2_steer_refresh(): array
+{
+    $cfg = zapret2_get_config();
+    if (($cfg['steer_enabled'] ?? '') !== 'on') {
+        return zapret2_steer_ok(gettext('Steer is off, so the address table was left unchanged.'));
+    }
+    $selected = zapret2_steer_selected($cfg);
+    $names = [];
+    foreach ($selected as $id) {
+        $parsed = zapret2_list_parse(zapret2_list_read($id));
+        foreach ($parsed['domains'] as $domain) {
+            $names[$domain] = true;
+        }
+    }
+    $domainList = array_keys($names);
+    $truncatedDomains = count($domainList) > ZAPRET2_STEER_DOMAINS;
+    if ($truncatedDomains) {
+        $domainList = array_slice($domainList, 0, ZAPRET2_STEER_DOMAINS);
+    }
+    $skip = zapret2_steer_skip_addresses((string) ($cfg['steer_gateway'] ?? ''));
+    $addresses = [];
+    $truncatedAddresses = false;
+    $missCount = 0;
+    $missSample = [];
+    foreach ($domainList as $name) {
+        if (count($addresses) >= ZAPRET2_STEER_ADDRS) {
+            $truncatedAddresses = true;
+            break;
+        }
+        if (filter_var($name, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+            if (zapret2_steer_ip_ok($name, $skip)) {
+                $addresses[$name] = true;
+            }
+            continue;
+        }
+        $records = @dns_get_record($name, DNS_A);
+        if (!is_array($records) || $records === []) {
+            $missCount++;
+            if (count($missSample) < 8) {
+                $missSample[] = $name;
+            }
+            continue;
+        }
+        foreach ($records as $record) {
+            $ip = (string) ($record['ip'] ?? '');
+            if (!zapret2_steer_ip_ok($ip, $skip)) {
+                continue;
+            }
+            $addresses[$ip] = true;
+            if (count($addresses) >= ZAPRET2_STEER_ADDRS) {
+                $truncatedAddresses = true;
+                break;
+            }
+        }
+    }
+    $ips = array_keys($addresses);
+    sort($ips, SORT_STRING);
+    $path = zapret2_steer_table_path();
+    $dir = dirname($path);
+    if (!is_dir($dir) && !mkdir($dir, 0755, true) && !is_dir($dir)) {
+        return zapret2_steer_fail(gettext('Could not create the alias table directory.'));
+    }
+    // pfSense emits a urltable only when its URL is valid and the file is non-empty.
+    // 192.0.2.1 is documentation space, used so an empty result still loads.
+    $stored = $ips === [] ? [ZAPRET2_STEER_PLACEHOLDER] : $ips;
+    file_put_contents($path, implode("\n", $stored) . "\n");
+    chmod($path, 0644);
+    $replace = zapret2_exec('/sbin/pfctl -t ' . escapeshellarg(ZAPRET2_STEER_ALIAS) . ' -T replace -f ' . escapeshellarg($path));
+    $message = sprintf(
+        gettext('Steer resolved %1$d names to %2$d addresses.'),
+        count($domainList),
+        count($ips)
+    );
+    if ($truncatedDomains || $truncatedAddresses) {
+        $message .= ' ' . gettext('The list was cut at the limit.');
+    }
+    if ($replace['code'] !== 0) {
+        $message .= ' ' . gettext('The live table updates on the next firewall reload.');
+    }
+    zapret2_steer_write_status([
+        'time'                 => time(),
+        'domains'              => count($domainList),
+        'addresses'            => count($ips),
+        'truncated_domains'    => $truncatedDomains,
+        'truncated_addresses'  => $truncatedAddresses,
+        'ok'                   => true,
+        'message'              => $message,
+    ]);
+    $logged = 'refresh names=' . count($domainList) . ' addresses=' . count($ips) . ' pfctl=' . $replace['code'];
+    if ($truncatedDomains || $truncatedAddresses) {
+        $logged .= ' truncated';
+    }
+    if ($missCount > 0) {
+        $logged .= ' unresolved=' . $missCount;
+        if ($missSample !== []) {
+            $logged .= ' ' . implode(',', $missSample);
+        }
+    }
+    zapret2_steer_log($logged);
+    return zapret2_steer_ok($message);
+}
+
+function zapret2_steer_refresh_if_enabled(): ?array
+{
+    $cfg = zapret2_get_config();
+    if (($cfg['steer_enabled'] ?? '') !== 'on') {
+        return null;
+    }
+    return zapret2_steer_refresh();
+}
+
+function zapret2_steer_cron(bool $active): void
+{
+    zapret2_load_pf();
+    if (function_exists('install_cron_job')) {
+        install_cron_job(ZAPRET2_STEER_CRON, $active, '*/5', '*', '*', '*', '*', 'root');
+    }
+}
+
+function zapret2_steer_find_alias(): int
+{
+    global $config;
+    foreach (zapret2_as_list($config['aliases']['alias'] ?? null) as $index => $alias) {
+        if (is_array($alias) && ($alias['name'] ?? '') === ZAPRET2_STEER_ALIAS) {
+            return $index;
+        }
+    }
+    return -1;
+}
+
+function zapret2_steer_find_rule(): int
+{
+    global $config;
+    foreach (zapret2_as_list($config['filter']['rule'] ?? null) as $index => $rule) {
+        if (!is_array($rule)) {
+            continue;
+        }
+        if (($rule['descr'] ?? '') === ZAPRET2_STEER_RULE && ($rule['floating'] ?? '') === 'yes') {
+            return $index;
+        }
+    }
+    return -1;
+}
+
+function zapret2_steer_upsert_alias(): void
+{
+    global $config;
+    $alias = [
+        'name'        => ZAPRET2_STEER_ALIAS,
+        'type'        => 'urltable',
+        'url'         => 'https://127.0.0.1/zapret2-steer',
+        'updatefreq'  => '',
+        'address'     => '',
+        'descr'       => ZAPRET2_STEER_RULE,
+        'detail'      => '',
+    ];
+    $items = zapret2_as_list($config['aliases']['alias'] ?? null);
+    $index = zapret2_steer_find_alias();
+    if ($index >= 0) {
+        $items[$index] = array_merge($items[$index], $alias);
+    } else {
+        $items[] = $alias;
+    }
+    if (!isset($config['aliases']) || !is_array($config['aliases'])) {
+        $config['aliases'] = [];
+    }
+    $config['aliases']['alias'] = array_values($items);
+}
+
+function zapret2_steer_upsert_rule(string $gateway, array $ingress): void
+{
+    global $config;
+    $items = zapret2_as_list($config['filter']['rule'] ?? null);
+    $index = zapret2_steer_find_rule();
+    $now = time();
+    $existing = ($index >= 0 && is_array($items[$index])) ? $items[$index] : [];
+    $rule = [
+        'id'           => '',
+        'tracker'      => (string) ($existing['tracker'] ?? $now),
+        'type'         => 'pass',
+        'interface'    => implode(',', $ingress),
+        'floating'     => 'yes',
+        'quick'        => 'yes',
+        'direction'    => 'in',
+        'ipprotocol'   => 'inet',
+        'protocol'     => 'any',
+        'statetype'    => 'keep state',
+        'source'       => ['any' => ''],
+        'destination'  => ['address' => ZAPRET2_STEER_ALIAS],
+        'gateway'      => $gateway,
+        'descr'        => ZAPRET2_STEER_RULE,
+        'created'      => $existing['created'] ?? ['time' => $now, 'username' => 'zapret2'],
+        'updated'      => ['time' => $now, 'username' => 'zapret2'],
+    ];
+    if ($index >= 0) {
+        $items[$index] = $rule;
+    } else {
+        $items[] = $rule;
+    }
+    if (!isset($config['filter']) || !is_array($config['filter'])) {
+        $config['filter'] = [];
+    }
+    $config['filter']['rule'] = array_values($items);
+}
+
+function zapret2_steer_remove_objects(): void
+{
+    global $config;
+    $aliases = [];
+    foreach (zapret2_as_list($config['aliases']['alias'] ?? null) as $alias) {
+        if (is_array($alias) && ($alias['name'] ?? '') === ZAPRET2_STEER_ALIAS) {
+            continue;
+        }
+        $aliases[] = $alias;
+    }
+    if (isset($config['aliases']) && is_array($config['aliases'])) {
+        $config['aliases']['alias'] = array_values($aliases);
+    }
+    $rules = [];
+    foreach (zapret2_as_list($config['filter']['rule'] ?? null) as $rule) {
+        if (is_array($rule) && ($rule['descr'] ?? '') === ZAPRET2_STEER_RULE && ($rule['floating'] ?? '') === 'yes') {
+            continue;
+        }
+        $rules[] = $rule;
+    }
+    if (isset($config['filter']) && is_array($config['filter'])) {
+        $config['filter']['rule'] = array_values($rules);
+    }
+}
+
+function zapret2_steer_apply(array $cfg): array
+{
+    zapret2_load_pf();
+    $gateway = trim((string) ($cfg['steer_gateway'] ?? ''));
+    $choices = zapret2_steer_gateway_choices();
+    if ($gateway === '' || !isset($choices[$gateway])) {
+        return zapret2_steer_fail(gettext('Choose a gateway that already exists on this firewall.'));
+    }
+    if (zapret2_steer_selected($cfg) === []) {
+        return zapret2_steer_fail(gettext('Choose at least one list.'));
+    }
+    $ingress = zapret2_steer_ingress(zapret2_steer_bound_interfaces($gateway));
+    if ($ingress === []) {
+        return zapret2_steer_fail(gettext('No LAN or OPT interface is left to match. The WAN and the gateway interface are skipped.'));
+    }
+    $previous = zapret2_get_config();
+    $cfg['steer_enabled'] = 'on';
+    $cfg['steer_gateway'] = $gateway;
+    $cfg['steer_lists'] = implode(',', zapret2_steer_selected($cfg));
+    $ruleIndex = zapret2_steer_find_rule();
+    $previousInterfaces = '';
+    if ($ruleIndex >= 0) {
+        global $config;
+        $currentRules = zapret2_as_list($config['filter']['rule'] ?? null);
+        $previousInterfaces = (string) ($currentRules[$ruleIndex]['interface'] ?? '');
+    }
+    zapret2_steer_upsert_alias();
+    zapret2_steer_upsert_rule($gateway, $ingress);
+    zapret2_save_config($cfg);
+    $gatewayChanged = ($previous['steer_enabled'] ?? '') !== 'on'
+        || ($previous['steer_gateway'] ?? '') !== $gateway
+        || $previousInterfaces !== implode(',', $ingress);
+    zapret2_steer_cron(true);
+    $refreshed = zapret2_steer_refresh();
+    if ($gatewayChanged) {
+        zapret2_filter_configure();
+    }
+    zapret2_steer_log(
+        'on gateway=' . $gateway
+        . ' lists=' . $cfg['steer_lists']
+        . ' if=' . implode(',', $ingress)
+        . ($gatewayChanged ? ' filter-reload' : '')
+    );
+    $message = gettext('Steer is sending the selected lists through the gateway. New connections take the new path; open ones keep theirs until they close.');
+    if (($refreshed['message'] ?? '') !== '') {
+        $message .= ' ' . $refreshed['message'];
+    }
+    return zapret2_steer_ok($message);
+}
+
+function zapret2_steer_disable(array $cfg): array
+{
+    zapret2_load_pf();
+    $cfg['steer_enabled'] = '';
+    zapret2_steer_remove_objects();
+    zapret2_save_config($cfg);
+    zapret2_steer_cron(false);
+    $path = zapret2_steer_table_path();
+    if (is_file($path)) {
+        file_put_contents($path, '');
+    }
+    zapret2_exec('/sbin/pfctl -t ' . escapeshellarg(ZAPRET2_STEER_ALIAS) . ' -T flush 2>/dev/null; true');
+    zapret2_filter_configure();
+    zapret2_steer_log('off');
+    return zapret2_steer_ok(gettext('Steer is off. The floating rule and the address alias were removed.'));
+}
+
+function zapret2_steer_gateway_status(string $name): string
+{
+    zapret2_load_pf();
+    if ($name === '' || !function_exists('return_gateways_status')) {
+        return '';
+    }
+    $status = return_gateways_status(true);
+    if (!is_array($status) || !isset($status[$name])) {
+        return '';
+    }
+    $row = $status[$name];
+    if (is_array($row)) {
+        return (string) ($row['status'] ?? '');
+    }
+    return is_string($row) ? $row : '';
+}
+
+function zapret2_wg_get(string $kind): array
+{
+    global $config;
+    return zapret2_as_list($config['installedpackages']['wireguard'][$kind]['item'] ?? null);
+}
+
+function zapret2_wg_set(string $kind, array $items): void
+{
+    global $config;
+    if (!isset($config['installedpackages']['wireguard']) || !is_array($config['installedpackages']['wireguard'])) {
+        $config['installedpackages']['wireguard'] = [];
+    }
+    $config['installedpackages']['wireguard'][$kind]['item'] = array_values($items);
+}
+
+function zapret2_warp_find_tunnel(): array
+{
+    foreach (zapret2_wg_get('tunnels') as $index => $tunnel) {
+        if (is_array($tunnel) && ($tunnel['descr'] ?? '') === ZAPRET2_WARP_DESCR) {
+            return [$index, $tunnel];
+        }
+    }
+    return [-1, []];
+}
+
+function zapret2_warp_dir(): string
+{
+    if (!is_dir(ZAPRET2_WARP_DIR)) {
+        mkdir(ZAPRET2_WARP_DIR, 0700, true);
+    }
+    chmod(ZAPRET2_WARP_DIR, 0700);
+    return ZAPRET2_WARP_DIR;
+}
+
+function zapret2_wgcf_ensure(): array
+{
+    if (is_file(ZAPRET2_WGCF_BIN) && hash_file('sha256', ZAPRET2_WGCF_BIN) === ZAPRET2_WGCF_SHA) {
+        return zapret2_steer_ok(ZAPRET2_WGCF_BIN);
+    }
+    $tmp = ZAPRET2_WARP_DIR . '/wgcf.download';
+    zapret2_warp_dir();
+    $fetch = zapret2_exec('/usr/local/bin/curl -fsSL --max-time 180 ' . escapeshellarg(ZAPRET2_WGCF_URL) . ' -o ' . escapeshellarg($tmp));
+    if ($fetch['code'] !== 0 || !is_file($tmp)) {
+        @unlink($tmp);
+        return zapret2_steer_fail(gettext('Could not download wgcf.') . ' ' . zapret2_redact($fetch['out']));
+    }
+    $hash = hash_file('sha256', $tmp);
+    if ($hash !== ZAPRET2_WGCF_SHA) {
+        @unlink($tmp);
+        return zapret2_steer_fail(gettext('The downloaded wgcf file did not match the expected checksum.'));
+    }
+    if (!rename($tmp, ZAPRET2_WGCF_BIN)) {
+        @unlink($tmp);
+        return zapret2_steer_fail(gettext('Could not install wgcf.'));
+    }
+    chmod(ZAPRET2_WGCF_BIN, 0555);
+    file_put_contents(ZAPRET2_WARP_DIR . '/installed-wgcf', "wgcf 2.3.1\n");
+    chmod(ZAPRET2_WARP_DIR . '/installed-wgcf', 0600);
+    return zapret2_steer_ok(ZAPRET2_WGCF_BIN);
+}
+
+/**
+ * @return array{ok:bool, message?:string, private?:string, address?:string, peer?:string, host?:string, port?:string}
+ */
+function zapret2_warp_parse_profile(string $text): array
+{
+    $private = '';
+    $address = '';
+    $peer = '';
+    $host = 'engage.cloudflareclient.com';
+    $port = '2408';
+    foreach (preg_split('/\r\n|\n|\r/', $text) as $line) {
+        if (!str_contains($line, '=')) {
+            continue;
+        }
+        [$key, $value] = array_map('trim', explode('=', $line, 2));
+        if ($key === 'PrivateKey') {
+            $private = $value;
+        } elseif ($key === 'Address' && $address === '') {
+            foreach (explode(',', $value) as $one) {
+                $one = trim($one);
+                if (preg_match('/^(\d+\.\d+\.\d+\.\d+)\/(\d+)$/', $one, $match)) {
+                    $address = $match[1];
+                    break;
+                }
+            }
+        } elseif ($key === 'PublicKey') {
+            $peer = $value;
+        } elseif ($key === 'Endpoint') {
+            if (preg_match('/^(.+):(\d+)$/', $value, $match)) {
+                $host = trim($match[1], '[]');
+                $port = $match[2];
+            }
+        }
+    }
+    $keyOk = static function (string $value): bool {
+        return (bool) preg_match('/^[A-Za-z0-9+\/]{42,44}={0,2}$/', $value);
+    };
+    if (!$keyOk($private) || !$keyOk($peer) || !filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+        return zapret2_steer_fail(gettext('The WARP profile did not contain an IPv4 address and a key pair.'));
+    }
+    if (!preg_match('/^\d+$/', $port) || (int) $port < 1 || (int) $port > 65535) {
+        return zapret2_steer_fail(gettext('The WARP profile has no usable endpoint port.'));
+    }
+    return [
+        'ok'      => true,
+        'private' => $private,
+        'address' => $address,
+        'peer'    => $peer,
+        'host'    => $host,
+        'port'    => $port,
+    ];
+}
+
+function zapret2_wg_pubkey(string $private): string
+{
+    foreach (['/usr/bin/wg', '/usr/local/bin/wg'] as $bin) {
+        if (!is_executable($bin)) {
+            continue;
+        }
+        $spec = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+        $proc = proc_open(escapeshellarg($bin) . ' pubkey', $spec, $pipes);
+        if (!is_resource($proc)) {
+            continue;
+        }
+        fwrite($pipes[0], $private);
+        fclose($pipes[0]);
+        $public = trim((string) stream_get_contents($pipes[1]));
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        proc_close($proc);
+        if (preg_match('/^[A-Za-z0-9+\/]{42,44}={0,2}$/', $public)) {
+            return $public;
+        }
+    }
+    return '';
+}
+
+function zapret2_default_interface(): string
+{
+    $out = shell_exec('/sbin/route -n get -inet default 2>/dev/null');
+    if (!is_string($out)) {
+        return '';
+    }
+    if (preg_match('/^\s*interface:\s*(\S+)/m', $out, $match)) {
+        return $match[1];
+    }
+    return '';
+}
+
+function zapret2_warp_listen_port(array $tunnels, int $keep): string
+{
+    if ($keep > 0) {
+        return (string) $keep;
+    }
+    $used = [];
+    foreach ($tunnels as $tunnel) {
+        if (is_array($tunnel) && !empty($tunnel['listenport'])) {
+            $used[(int) $tunnel['listenport']] = true;
+        }
+    }
+    for ($port = 51820; $port < 51920; $port++) {
+        if (!isset($used[$port])) {
+            return (string) $port;
+        }
+    }
+    return '51829';
+}
+
+function zapret2_warp_find_interface(string $tun): string
+{
+    global $config;
+    foreach ($config['interfaces'] ?? [] as $name => $if) {
+        if (!is_array($if)) {
+            continue;
+        }
+        if (($if['descr'] ?? '') === ZAPRET2_WARP_DESCR) {
+            return (string) $name;
+        }
+        if ($tun !== '' && ($if['if'] ?? '') === $tun) {
+            return (string) $name;
+        }
+    }
+    return '';
+}
+
+function zapret2_next_opt(): string
+{
+    global $config;
+    for ($n = 1; $n < 1000; $n++) {
+        if (!isset($config['interfaces']['opt' . $n])) {
+            return 'opt' . $n;
+        }
+    }
+    return '';
+}
+
+function zapret2_warp_write(array $profile, string $public): array
+{
+    global $config;
+    foreach (zapret2_as_list($config['gateways']['gateway_item'] ?? null) as $gw) {
+        if (is_array($gw) && ($gw['name'] ?? '') === ZAPRET2_WARP_GW && ($gw['descr'] ?? '') !== ZAPRET2_WARP_DESCR) {
+            return zapret2_steer_fail(gettext('A gateway named ZAPRET2_WARP already exists.'));
+        }
+    }
+    [$index, $existing] = zapret2_warp_find_tunnel();
+    $tunnels = zapret2_wg_get('tunnels');
+    $tun = (string) ($existing['name'] ?? '');
+    if ($tun === '') {
+        if (function_exists('next_wg_if')) {
+            $tun = (string) next_wg_if();
+        }
+        if ($tun === '') {
+            $used = [];
+            foreach ($tunnels as $tunnel) {
+                if (is_array($tunnel) && preg_match('/^tun_wg(\d+)$/', (string) ($tunnel['name'] ?? ''), $match)) {
+                    $used[(int) $match[1]] = true;
+                }
+            }
+            for ($n = 0; $n < 100; $n++) {
+                if (!isset($used[$n])) {
+                    $tun = 'tun_wg' . $n;
+                    break;
+                }
+            }
+        }
+    }
+    if ($tun === '') {
+        return zapret2_steer_fail(gettext('No free WireGuard tunnel name is left.'));
+    }
+    $listen = zapret2_warp_listen_port($tunnels, (int) ($existing['listenport'] ?? 0));
+    $tunnel = [
+        'enabled'    => 'yes',
+        'name'       => $tun,
+        'descr'      => ZAPRET2_WARP_DESCR,
+        'listenport' => $listen,
+        'privatekey' => $profile['private'],
+        'publickey'  => $public,
+        'mtu'        => '1280',
+        'addresses'  => [
+            'row' => [
+                ['address' => $profile['address'], 'mask' => '32', 'descr' => ZAPRET2_WARP_DESCR],
+            ],
+        ],
+    ];
+    if ($index >= 0) {
+        $tunnels[$index] = $tunnel;
+    } else {
+        $tunnels[] = $tunnel;
+    }
+    zapret2_wg_set('tunnels', $tunnels);
+
+    $peers = array_values(array_filter(zapret2_wg_get('peers'), static function ($peer): bool {
+        return !(is_array($peer) && ($peer['descr'] ?? '') === ZAPRET2_WARP_DESCR);
+    }));
+    $peers[] = [
+        'enabled'             => 'yes',
+        'tun'                 => $tun,
+        'descr'               => ZAPRET2_WARP_DESCR,
+        'publickey'           => $profile['peer'],
+        'presharedkey'        => '',
+        'persistentkeepalive' => '25',
+        'endpoint'            => $profile['host'],
+        'port'                => $profile['port'],
+        'allowedips'          => [
+            'row' => [
+                ['address' => '0.0.0.0', 'mask' => '0', 'descr' => ZAPRET2_WARP_DESCR],
+            ],
+        ],
+    ];
+    zapret2_wg_set('peers', $peers);
+
+    if (!isset($config['installedpackages']['wireguard']['config'][0]) || !is_array($config['installedpackages']['wireguard']['config'][0])) {
+        $config['installedpackages']['wireguard']['config'][0] = [];
+    }
+    $config['installedpackages']['wireguard']['config'][0]['enable'] = 'on';
+
+    $opt = zapret2_warp_find_interface($tun);
+    if ($opt === '') {
+        $opt = zapret2_next_opt();
+    }
+    if ($opt === '') {
+        return zapret2_steer_fail(gettext('No free OPT interface is left.'));
+    }
+    $config['interfaces'][$opt] = [
+        'enable'   => true,
+        'descr'    => ZAPRET2_WARP_DESCR,
+        'if'       => $tun,
+        'ipaddr'   => $profile['address'],
+        'subnet'   => '32',
+        'ipaddrv6' => 'none',
+        'gateway'  => ZAPRET2_WARP_GW,
+        'mtu'      => '1280',
+        'spoofmac' => '',
+    ];
+
+    $gateways = zapret2_as_list($config['gateways']['gateway_item'] ?? null);
+    $gwIndex = -1;
+    foreach ($gateways as $i => $gw) {
+        if (!is_array($gw)) {
+            continue;
+        }
+        if (($gw['name'] ?? '') === ZAPRET2_WARP_GW) {
+            $gwIndex = $i;
+        }
+    }
+    $gateway = [
+        'interface'    => $opt,
+        'gateway'      => $profile['address'],
+        'name'         => ZAPRET2_WARP_GW,
+        'weight'       => '1',
+        'ipprotocol'   => 'inet',
+        'descr'        => ZAPRET2_WARP_DESCR,
+        'monitor'      => '1.1.1.1',
+        'interval'     => '',
+        'alert_interval' => '',
+    ];
+    if ($gwIndex >= 0) {
+        $gateways[$gwIndex] = array_merge($gateways[$gwIndex], $gateway);
+    } else {
+        $gateways[] = $gateway;
+    }
+    if (!isset($config['gateways']) || !is_array($config['gateways'])) {
+        $config['gateways'] = [];
+    }
+    $config['gateways']['gateway_item'] = array_values($gateways);
+
+    zapret2_warp_nat($opt);
+    return ['ok' => true, 'tun' => $tun, 'opt' => $opt, 'message' => ''];
+}
+
+function zapret2_warp_nat(string $opt): void
+{
+    global $config;
+    $mode = (string) ($config['nat']['outbound']['mode'] ?? 'automatic');
+    if ($mode === 'automatic' || $mode === 'disabled') {
+        return;
+    }
+    $rules = array_values(array_filter(zapret2_as_list($config['nat']['outbound']['rule'] ?? null), static function ($rule): bool {
+        return !(is_array($rule) && ($rule['descr'] ?? '') === ZAPRET2_WARP_DESCR);
+    }));
+    $sources = zapret2_steer_ingress([$opt]);
+    if ($sources === []) {
+        $sources = ['any'];
+    }
+    $now = time();
+    foreach ($sources as $source) {
+        $rules[] = [
+            'interface'     => $opt,
+            'source'        => $source === 'any' ? ['any' => ''] : ['network' => $source],
+            'destination'   => ['any' => ''],
+            'ipprotocol'    => 'inet',
+            'protocol'      => 'any',
+            'target'        => '',
+            'targetip'      => '',
+            'sourceport'    => '',
+            'natport'       => '',
+            'staticnatport' => '',
+            'descr'         => ZAPRET2_WARP_DESCR,
+            'created'       => ['time' => $now, 'username' => 'zapret2'],
+            'updated'       => ['time' => $now, 'username' => 'zapret2'],
+        ];
+    }
+    if (!isset($config['nat']['outbound']) || !is_array($config['nat']['outbound'])) {
+        $config['nat']['outbound'] = ['mode' => $mode];
+    }
+    $config['nat']['outbound']['rule'] = array_values($rules);
+}
+
+function zapret2_warp_remove_objects(): array
+{
+    global $config;
+    [$index, $tunnel] = zapret2_warp_find_tunnel();
+    $tun = (string) ($tunnel['name'] ?? '');
+    if ($index >= 0) {
+        $tunnels = zapret2_wg_get('tunnels');
+        unset($tunnels[$index]);
+        zapret2_wg_set('tunnels', $tunnels);
+    }
+    zapret2_wg_set('peers', array_values(array_filter(zapret2_wg_get('peers'), static function ($peer): bool {
+        return !(is_array($peer) && ($peer['descr'] ?? '') === ZAPRET2_WARP_DESCR);
+    })));
+    $opt = zapret2_warp_find_interface($tun);
+    if ($opt !== '') {
+        if (function_exists('interface_bring_down')) {
+            interface_bring_down($opt);
+        }
+        unset($config['interfaces'][$opt]);
+    }
+    $gateways = [];
+    foreach (zapret2_as_list($config['gateways']['gateway_item'] ?? null) as $gw) {
+        if (is_array($gw) && ($gw['name'] ?? '') === ZAPRET2_WARP_GW && ($gw['descr'] ?? '') === ZAPRET2_WARP_DESCR) {
+            continue;
+        }
+        $gateways[] = $gw;
+    }
+    if (isset($config['gateways']) && is_array($config['gateways'])) {
+        $config['gateways']['gateway_item'] = array_values($gateways);
+    }
+    if (isset($config['nat']['outbound']['rule'])) {
+        $config['nat']['outbound']['rule'] = array_values(array_filter(
+            zapret2_as_list($config['nat']['outbound']['rule']),
+            static function ($rule): bool {
+                return !(is_array($rule) && ($rule['descr'] ?? '') === ZAPRET2_WARP_DESCR);
+            }
+        ));
+    }
+    return ['tun' => $tun, 'opt' => $opt];
+}
+
+function zapret2_warp_sync(): void
+{
+    if (function_exists('wg_resync')) {
+        wg_resync();
+    }
+    if (function_exists('system_routing_configure')) {
+        system_routing_configure();
+    }
+    if (function_exists('setup_gateways_monitor')) {
+        setup_gateways_monitor();
+    }
+    zapret2_filter_configure();
+}
+
+function zapret2_warp_forget(): void
+{
+    $stamp = ZAPRET2_WARP_DIR . '/installed-wgcf';
+    $ours = is_file($stamp);
+    if (is_dir(ZAPRET2_WARP_DIR)) {
+        foreach (scandir(ZAPRET2_WARP_DIR) ?: [] as $name) {
+            if ($name === '.' || $name === '..') {
+                continue;
+            }
+            $path = ZAPRET2_WARP_DIR . '/' . $name;
+            if (is_file($path)) {
+                unlink($path);
+            }
+        }
+        @rmdir(ZAPRET2_WARP_DIR);
+    }
+    if ($ours && is_file(ZAPRET2_WGCF_BIN)) {
+        unlink(ZAPRET2_WGCF_BIN);
+    }
+}
+
+function zapret2_warp_up(): array
+{
+    global $config;
+    zapret2_load_pf();
+    if (!is_file(ZAPRET2_WG_INC)) {
+        return zapret2_steer_fail(gettext('Install the WireGuard package from System → Package Manager first. Steer does not install it.'));
+    }
+    require_once ZAPRET2_WG_INC;
+    if (!function_exists('wg_resync')) {
+        return zapret2_steer_fail(gettext('WireGuard is installed, but it has no wg_resync(). Update that package.'));
+    }
+    $binary = zapret2_wgcf_ensure();
+    if (empty($binary['ok'])) {
+        return $binary;
+    }
+    $bin = ZAPRET2_WGCF_BIN;
+    $help = zapret2_exec(escapeshellarg($bin) . ' register --help');
+    if (!str_contains($help['out'], '--accept-tos')) {
+        return zapret2_steer_fail(gettext('This wgcf build cannot accept the terms on its own, so registration was not started.'));
+    }
+    $dir = zapret2_warp_dir();
+    if (!is_file($dir . '/wgcf-account.toml')) {
+        $reg = zapret2_exec('cd ' . escapeshellarg($dir) . ' && ' . escapeshellarg($bin) . ' register --accept-tos');
+        if ($reg['code'] !== 0 || !is_file($dir . '/wgcf-account.toml')) {
+            return zapret2_steer_fail(gettext('WARP registration failed.') . ' ' . zapret2_redact($reg['out']));
+        }
+        chmod($dir . '/wgcf-account.toml', 0600);
+        zapret2_steer_log('warp: registered a new device');
+    } else {
+        zapret2_steer_log('warp: reused the saved account');
+    }
+    $genHelp = zapret2_exec(escapeshellarg($bin) . ' generate --help');
+    $keepalive = str_contains($genHelp['out'], 'keepalive') ? ' --keepalive=25' : '';
+    $gen = zapret2_exec('cd ' . escapeshellarg($dir) . ' && ' . escapeshellarg($bin) . ' generate' . $keepalive);
+    $profilePath = $dir . '/wgcf-profile.conf';
+    if ($gen['code'] !== 0 || !is_file($profilePath)) {
+        return zapret2_steer_fail(gettext('WARP did not produce a WireGuard profile.') . ' ' . zapret2_redact($gen['out']));
+    }
+    chmod($profilePath, 0600);
+    $profile = zapret2_warp_parse_profile((string) file_get_contents($profilePath));
+    if (empty($profile['ok'])) {
+        return $profile;
+    }
+    $public = zapret2_wg_pubkey($profile['private']);
+    if ($public === '') {
+        return zapret2_steer_fail(gettext('Could not derive the WireGuard public key. The WireGuard tools are not installed.'));
+    }
+    $before = zapret2_default_interface();
+    $savedDefault = $config['gateways']['defaultgw4'] ?? '';
+    $written = zapret2_warp_write($profile, $public);
+    if (empty($written['ok'])) {
+        return $written;
+    }
+    if ($savedDefault !== '') {
+        $config['gateways']['defaultgw4'] = $savedDefault;
+    }
+    $cfg = zapret2_get_config();
+    $cfg['steer_gateway'] = ZAPRET2_WARP_GW;
+    if (!isset($config['installedpackages']['zapret2']['config'][0]) || !is_array($config['installedpackages']['zapret2']['config'][0])) {
+        $config['installedpackages']['zapret2']['config'][0] = [];
+    }
+    $config['installedpackages']['zapret2']['config'][0] = $cfg;
+    if (function_exists('write_config')) {
+        write_config('Zapret2: bring up WARP');
+    }
+    $opt = (string) $written['opt'];
+    wg_resync();
+    if ($opt !== '' && function_exists('interface_configure')) {
+        interface_configure($opt);
+    }
+    zapret2_warp_sync();
+    $after = zapret2_default_interface();
+    if ($after === (string) $written['tun'] && $after !== $before) {
+        zapret2_warp_remove_objects();
+        if (function_exists('write_config')) {
+            write_config('Zapret2: roll back WARP');
+        }
+        zapret2_warp_sync();
+        return zapret2_steer_fail(gettext('WARP took over the default route, so the tunnel was removed. The WAN route is unchanged.'));
+    }
+    $mode = (string) ($config['nat']['outbound']['mode'] ?? 'automatic');
+    $message = gettext('WARP is up. The gateway ZAPRET2_WARP is selected for Steer.');
+    if ($mode === 'disabled') {
+        $message .= ' ' . gettext('Outbound NAT is disabled, so clients still need a NAT rule on this interface.');
+    }
+    zapret2_steer_log('warp: up tun=' . $written['tun'] . ' if=' . $opt . ' default=' . $after . ' nat=' . $mode);
+    return zapret2_steer_ok($message);
+}
+
+function zapret2_warp_down(): array
+{
+    zapret2_load_pf();
+    if (is_file(ZAPRET2_WG_INC)) {
+        require_once ZAPRET2_WG_INC;
+    }
+    global $config;
+    zapret2_warp_remove_objects();
+    $cfg = zapret2_get_config();
+    $cleared = false;
+    if (($cfg['steer_gateway'] ?? '') === ZAPRET2_WARP_GW) {
+        $cfg['steer_gateway'] = '';
+        $cfg['steer_enabled'] = '';
+        zapret2_steer_remove_objects();
+        zapret2_steer_cron(false);
+        $cleared = true;
+    }
+    if (!isset($config['installedpackages']['zapret2']['config'][0]) || !is_array($config['installedpackages']['zapret2']['config'][0])) {
+        $config['installedpackages']['zapret2']['config'][0] = [];
+    }
+    $config['installedpackages']['zapret2']['config'][0] = $cfg;
+    if (function_exists('write_config')) {
+        write_config('Zapret2: remove WARP');
+    }
+    zapret2_warp_sync();
+    $message = gettext('The WARP tunnel, interface, gateway, and NAT rule were removed. The account file was kept.');
+    if ($cleared) {
+        $message .= ' ' . gettext('Steer was turned off because it was using that gateway.');
+    }
+    zapret2_steer_log('warp: removed' . ($cleared ? ' steer-off' : ''));
+    return zapret2_steer_ok($message);
+}
+
+function zapret2_warp_status(): array
+{
+    [$index] = zapret2_warp_find_tunnel();
+    $gateways = zapret2_as_list($GLOBALS['config']['gateways']['gateway_item'] ?? null);
+    $hasGw = false;
+    foreach ($gateways as $gw) {
+        if (is_array($gw) && ($gw['name'] ?? '') === ZAPRET2_WARP_GW) {
+            $hasGw = true;
+        }
+    }
+    return [
+        'wireguard' => is_file(ZAPRET2_WG_INC),
+        'account'   => is_file(ZAPRET2_WARP_DIR . '/wgcf-account.toml'),
+        'tunnel'    => $index >= 0,
+        'gateway'   => $hasGw,
+    ];
+}
+
+function zapret2_steer_deinstall(bool $forgetAccount): void
+{
+    zapret2_load_pf();
+    if (is_file(ZAPRET2_WG_INC)) {
+        require_once ZAPRET2_WG_INC;
+    }
+    zapret2_steer_cron(false);
+    zapret2_steer_remove_objects();
+    zapret2_warp_remove_objects();
+    $path = zapret2_steer_table_path();
+    if (is_file($path)) {
+        @unlink($path);
+    }
+    if (is_file(ZAPRET2_STEER_STATUS)) {
+        @unlink(ZAPRET2_STEER_STATUS);
+    }
+    if ($forgetAccount && is_file(ZAPRET2_STEER_LOG)) {
+        @unlink(ZAPRET2_STEER_LOG);
+    }
+    if ($forgetAccount) {
+        zapret2_warp_forget();
+    }
+    if (function_exists('write_config')) {
+        write_config('Zapret2: remove steer');
+    }
+    zapret2_warp_sync();
+}
+
+// ---------------------------------------------------------------------------
 // CLI entry point (when invoked directly as: php zapret2.inc <cmd>)
 // ---------------------------------------------------------------------------
 
@@ -984,8 +4425,16 @@ if (php_sapi_name() === 'cli' && isset($argv[0]) && basename($argv[0]) === 'zapr
             }
             echo 'OK: ' . zapret2_build_command_dry() . "\n";
             exit(0);
+        case 'lists-update':
+            $result = zapret2_list_refresh_exclude(false);
+            echo ($result['message'] ?? '') . "\n";
+            exit(!empty($result['ok']) ? 0 : 1);
+        case 'steer-refresh':
+            $result = zapret2_steer_refresh();
+            echo ($result['message'] ?? '') . "\n";
+            exit(!empty($result['ok']) ? 0 : 1);
         default:
-            fwrite(STDERR, "Usage: zapret2.inc [start|stop|restart|status|configtest]\n");
+            fwrite(STDERR, "Usage: zapret2.inc [start|stop|restart|status|configtest|lists-update|steer-refresh]\n");
             exit(1);
     }
 }

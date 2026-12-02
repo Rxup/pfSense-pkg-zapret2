@@ -47,6 +47,9 @@
         discord_enabled      — "on" or "" — adds --hostlist with Discord domains to dvtws2,
                                overrides alias_name (rule 100 uses 'any')
         discord_udp_enabled  — "on" or "" — adds IPFW rules 101-102 for Discord UDP voice/video
+        steer_enabled        — "on" or "" — floating rule for selected host lists
+        steer_gateway        — name of an existing gateway or gateway group
+        steer_lists          — comma-separated list ids: user, google, video, discord
     -->
     <zapret2>
       <config>
@@ -59,6 +62,9 @@
           <alias_name></alias_name>
           <discord_enabled></discord_enabled>
           <discord_udp_enabled></discord_udp_enabled>
+          <steer_enabled></steer_enabled>
+          <steer_gateway></steer_gateway>
+          <steer_lists>user,google</steer_lists>
         </item>
       </config>
     </zapret2>

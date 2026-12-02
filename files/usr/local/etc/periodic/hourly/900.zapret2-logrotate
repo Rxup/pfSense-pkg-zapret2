@@ -1,0 +1,11 @@
+#!/bin/sh
+# Hourly cap for the Zapret2 DPI log. See rotate-zapret2-log.sh.
+
+if [ -r /etc/defaults/periodic.conf ]; then
+    . /etc/defaults/periodic.conf
+fi
+if [ -r /etc/periodic.conf ]; then
+    . /etc/periodic.conf
+fi
+
+/bin/sh /usr/local/share/zapret2/rotate-zapret2-log.sh

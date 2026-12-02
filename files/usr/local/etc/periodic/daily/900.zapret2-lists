@@ -1,0 +1,11 @@
+#!/bin/sh
+# Replace the Zapret2 exclusion list when a schedule is set and it is due.
+
+if [ -r /etc/defaults/periodic.conf ]; then
+    . /etc/defaults/periodic.conf
+fi
+if [ -r /etc/periodic.conf ]; then
+    . /etc/periodic.conf
+fi
+
+/usr/local/bin/php /usr/local/pkg/zapret2/includes/zapret2.inc lists-update

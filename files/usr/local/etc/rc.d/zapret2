@@ -36,6 +36,11 @@ zapret2_start()
         exit 1
     fi
     echo "Starting ${name}..."
+    mkdir -p /var/etc/newsyslog.conf.d
+    if [ -f /usr/local/etc/newsyslog.conf.d/zapret2.conf ]; then
+        cp /usr/local/etc/newsyslog.conf.d/zapret2.conf /var/etc/newsyslog.conf.d/zapret2.conf
+        chmod 644 /var/etc/newsyslog.conf.d/zapret2.conf
+    fi
     "${ZAPRET2_PHP}" "${ZAPRET2_INC}" start
 }
 

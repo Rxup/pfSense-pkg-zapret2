@@ -44,6 +44,15 @@ AJAX requests (Health Check button) include pfSense's `csrfMagicName`/`csrfMagic
 - `uninstall.sh` removes only explicitly listed files — no wildcards or recursive deletes on variable paths
 - Log file is append-only (`FILE_APPEND` flag in PHP)
 
+## Steer and WARP
+
+- The gateway name on the Steer page is accepted only when it is already present in pfSense's gateway or gateway-group list. It is not interpolated into a shell command.
+- The floating rule and the `zapret2_steer` alias are rewritten by description and name. Disable and uninstall delete those two objects and reload pf.
+- **Bring up WARP** downloads `wgcf` 2.3.1 and checks SHA256 `1d7742074215c7e4b4f574d0b5ab5675cd94e38e8ded88e1da29d9e681c746c3` before installing it. Registration runs only when `wgcf register --help` offers `--accept-tos`.
+- The WARP private key is stored in the firewall configuration, as with any WireGuard tunnel created in the GUI. The account file is mode `0600` under `/usr/local/etc/zapret2/warp/`.
+- The package refuses to keep a WARP tunnel that becomes the default route, and it does not change `defaultgw4` to that gateway.
+- Uninstall removes the tunnel, interface, gateway, NAT rules marked `Zapret2 WARP`, the account directory, and a `wgcf` binary this package installed.
+
 ## Rollback
 
 If something goes wrong:
@@ -57,7 +66,7 @@ ipfw delete 100 2>/dev/null
 sh /path/to/pfSense-pkg-zapret2/uninstall.sh
 ```
 
-pfSense config is restored by removing the `<zapret2>` block from `config.xml` (see UNINSTALL.md). All other pfSense settings are untouched.
+pfSense config is restored by removing the `<zapret2>` block from `config.xml` (see UNINSTALL.md). Uninstall also removes the Steer floating rule, the `zapret2_steer` alias, and a WARP tunnel this package created. Other firewall rules, tunnels, and gateways are left in place.
 
 ## Reporting Security Issues
 

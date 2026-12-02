@@ -1,0 +1,97 @@
+#!/bin/sh
+#
+# PROVIDE: zapret2_tgproxy
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+#
+# zapret2_tgproxy_enable="YES"
+#
+
+. /etc/rc.subr
+
+name="zapret2_tgproxy"
+rcvar="zapret2_tgproxy_enable"
+desc="Zapret2 Telegram MTProxy"
+pidfile="/var/run/zapret2-tgproxy.pid"
+
+start_cmd="zapret2_tgproxy_start"
+stop_cmd="zapret2_tgproxy_stop"
+restart_cmd="zapret2_tgproxy_restart"
+status_cmd="zapret2_tgproxy_status"
+
+zapret2_tgproxy_start()
+{
+    # pfSense cron reads /var/etc/newsyslog.conf.d only. That directory is
+    # rebuilt, so the packaged file is copied again on each start.
+    mkdir -p /var/etc/newsyslog.conf.d
+    if [ -f /usr/local/etc/newsyslog.conf.d/zapret2.conf ]; then
+        cp /usr/local/etc/newsyslog.conf.d/zapret2.conf /var/etc/newsyslog.conf.d/zapret2.conf
+        chmod 644 /var/etc/newsyslog.conf.d/zapret2.conf
+    fi
+    if ! /bin/sh /usr/local/share/zapret2/tgproxy-fetch.sh; then
+        echo "ERROR: could not install Telegram proxy sources" >&2
+        return 1
+    fi
+    if [ ! -x /usr/local/bin/python3.11 ]; then
+        echo "ERROR: /usr/local/bin/python3.11 is missing" >&2
+        return 1
+    fi
+    zapret2_tgproxy_stop
+    echo "Starting ${name}..."
+    # The runner writes and rotates its own log. daemon must not hold
+    # that file open, or a renamed log would keep growing.
+    /usr/sbin/daemon -f -p "${pidfile}" \
+        /usr/local/bin/python3.11 /usr/local/share/zapret2/tgproxy_run.py
+}
+
+zapret2_tgproxy_stop()
+{
+    if [ ! -f "${pidfile}" ]; then
+        return 0
+    fi
+    pid=$(cat "${pidfile}" 2>/dev/null || true)
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+        echo "Stopping ${name} (pid ${pid})..."
+        kill "${pid}" 2>/dev/null || true
+        i=0
+        while kill -0 "${pid}" 2>/dev/null && [ "$i" -lt 50 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if kill -0 "${pid}" 2>/dev/null; then
+            kill -9 "${pid}" 2>/dev/null || true
+        fi
+    fi
+    rm -f "${pidfile}"
+}
+
+zapret2_tgproxy_restart()
+{
+    zapret2_tgproxy_stop
+    zapret2_tgproxy_start
+}
+
+zapret2_tgproxy_status()
+{
+    if [ -f "${pidfile}" ]; then
+        pid=$(cat "${pidfile}" 2>/dev/null || true)
+        if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+            echo "${name} is running as pid ${pid}."
+            return 0
+        fi
+    fi
+    echo "${name} is not running."
+    return 1
+}
+
+load_rc_config "${name}"
+: "${zapret2_tgproxy_enable:=NO}"
+
+case "$1" in
+    onestart)   zapret2_tgproxy_start;   exit $? ;;
+    onestop)    zapret2_tgproxy_stop;    exit $? ;;
+    onerestart) zapret2_tgproxy_restart; exit $? ;;
+    onestatus)  zapret2_tgproxy_status;  exit $? ;;
+esac
+
+run_rc_command "$1"

@@ -48,17 +48,50 @@ if ipfw list 2>/dev/null | grep -q "divert"; then
     ipfw delete 100 2>/dev/null && info "IPFW divert rule removed" || warn "Could not remove IPFW rule 100"
 fi
 
+if [ -f /var/run/zapret2-tgproxy.pid ]; then
+    TPID=$(cat /var/run/zapret2-tgproxy.pid)
+    if kill -0 "$TPID" 2>/dev/null; then
+        kill "$TPID" 2>/dev/null && info "Stopped Telegram proxy (pid $TPID)" || warn "Could not stop Telegram proxy pid $TPID"
+    fi
+    rm -f /var/run/zapret2-tgproxy.pid
+fi
+
 # Disable on boot
 RC_CONF=/etc/rc.conf.local
 if [ -f "$RC_CONF" ] && grep -q "zapret2_enable" "$RC_CONF"; then
     sed -i '' '/zapret2_enable/d' "$RC_CONF"
     info "Removed zapret2_enable from $RC_CONF"
 fi
+if [ -f "$RC_CONF" ] && grep -q "zapret2_tgproxy_enable" "$RC_CONF"; then
+    sed -i '' '/zapret2_tgproxy_enable/d' "$RC_CONF"
+    info "Removed zapret2_tgproxy_enable from $RC_CONF"
+fi
+
+# Drop the floating rule, alias, WARP tunnel, and account while the helper still exists.
+section "Removing Steer routes"
+php -r '
+require_once("/etc/inc/globals.inc");
+require_once("/etc/inc/config.inc");
+require_once("/etc/inc/functions.inc");
+require_once("/usr/local/pkg/zapret2/includes/zapret2.inc");
+if (function_exists("zapret2_steer_deinstall")) {
+    zapret2_steer_deinstall(true);
+    echo "Steer removed" . PHP_EOL;
+}
+' || warn "Steer cleanup failed (may be OK outside pfSense)"
 
 # ---- Remove plugin files ----
 section "Removing plugin files"
 
 rm -f /usr/local/www/zapret2/zapret2.php
+rm -f /usr/local/www/zapret2/zapret2_tgproxy.php
+rm -f /usr/local/www/zapret2/zapret2_tgproxy_log.php
+rm -f /usr/local/www/zapret2/zapret2_tgproxy_diag.php
+rm -f /usr/local/www/zapret2/zapret2_learned.php
+rm -f /usr/local/www/zapret2/zapret2_log.php
+rm -f /usr/local/www/zapret2/zapret2_lists.php
+rm -f /usr/local/www/zapret2/zapret2_steer.php
+rm -f /usr/local/www/shortcuts/pkg_zapret2.inc
 rmdir /usr/local/www/zapret2 2>/dev/null && true
 
 rm -f /usr/local/pkg/zapret2/includes/zapret2.inc
@@ -66,12 +99,44 @@ rmdir /usr/local/pkg/zapret2/includes 2>/dev/null && true
 rmdir /usr/local/pkg/zapret2 2>/dev/null && true
 
 rm -f /usr/local/etc/rc.d/zapret2
+rm -f /usr/local/etc/rc.d/zapret2_tgproxy
+rm -f /usr/local/etc/newsyslog.conf.d/zapret2.conf
+rm -f /var/etc/newsyslog.conf.d/zapret2.conf
 
 rm -f /usr/local/share/zapret2/healthcheck.sh
 rm -f /usr/local/share/zapret2/configtest.sh
+rm -f /usr/local/share/zapret2/tgproxy-fetch.sh
+rm -f /usr/local/share/zapret2/orch-strategies-fetch.sh
+rm -f /usr/local/etc/zapret2/state/orch-strategies.txt
+rm -f /usr/local/etc/zapret2/state/orch-strategies.rev
+rm -f /usr/local/share/zapret2/rotate-zapret2-log.sh
+rm -f /usr/local/etc/periodic/hourly/900.zapret2-logrotate
+rm -f /usr/local/etc/periodic/daily/900.zapret2-lists
+rm -rf /usr/local/share/zapret2/lists
+rm -f /usr/local/share/zapret2/tgproxy_run.py
+rm -f /usr/local/share/zapret2/pycompat/tgcrypto.py
+rmdir /usr/local/share/zapret2/pycompat 2>/dev/null && true
+rm -rf /usr/local/share/zapret2/tgproxy-src
+rm -f /usr/local/etc/zapret2/tgproxy.secret
+rm -f /usr/local/etc/zapret2/tgproxy.json
+rm -f /usr/local/etc/zapret2/tgproxy.port
+rm -f /var/log/zapret2-steer.log \
+    /var/log/zapret2-steer.log.bak.* \
+    /var/log/zapret2-steer.log.[0-9] \
+    /var/log/zapret2-steer.log.[0-9].gz \
+    /var/log/zapret2-steer.log.[0-9].bz2
+rm -f /var/log/zapret2-tgproxy.log \
+    /var/log/zapret2-tgproxy.log.bak.* \
+    /var/log/zapret2-tgproxy.log.[0-9] \
+    /var/log/zapret2-tgproxy.log.[0-9].gz \
+    /var/log/zapret2-tgproxy.log.[0-9].bz2
 rmdir /usr/local/share/zapret2 2>/dev/null && true
 
-rm -f /var/log/zapret2.log
+rm -f /var/log/zapret2.log \
+    /var/log/zapret2.log.bak.* \
+    /var/log/zapret2.log.[0-9] \
+    /var/log/zapret2.log.[0-9].gz \
+    /var/log/zapret2.log.[0-9].bz2
 
 info "Plugin files removed"
 
@@ -89,7 +154,10 @@ if (is_array(\$config['installedpackages']['menu'] ?? null)) {
     \$before = count(\$config['installedpackages']['menu']);
     \$config['installedpackages']['menu'] = array_values(array_filter(
         \$config['installedpackages']['menu'],
-        function(\$m) { return (\$m['name'] ?? '') !== 'Zapret2'; }
+        function(\$m) {
+            \$name = \$m['name'] ?? '';
+            return \$name !== 'Zapret2' && \$name !== 'Telegram Proxy';
+        }
     ));
     if (count(\$config['installedpackages']['menu']) < \$before) {
         echo 'Menu entry removed' . PHP_EOL;

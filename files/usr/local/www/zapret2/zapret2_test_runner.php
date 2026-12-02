@@ -147,14 +147,9 @@ function zapret2_run_http_test_incremental(string $taskFile, array &$state, stri
 
 function zapret2_run_dpi_test_incremental(string $taskFile, array &$state, string $profile): array
 {
-    $suiteJson = @file_get_contents(ZAPRET2_DPI_SUITE_URL);
-    if ($suiteJson === false) {
-        return ['dpi' => ['error' => 'Failed to fetch DPI suite']];
-    }
-
-    $suite = json_decode($suiteJson, true);
-    if (!is_array($suite)) {
-        return ['dpi' => ['error' => 'Invalid DPI suite JSON']];
+    $suite = zapret2_load_dpi_suite();
+    if ($suite === []) {
+        return ['dpi' => ['error' => 'DPI suite is missing']];
     }
 
     $payloadFile = tempnam('/tmp', 'zapret2_dpi_');

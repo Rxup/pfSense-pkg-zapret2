@@ -42,6 +42,12 @@
     <section>Services</section>
     <url>/zapret2/zapret2.php</url>
   </menu>
+  <menu>
+    <name>Telegram Proxy</name>
+    <tooltiptext>Local MTProxy for Telegram</tooltiptext>
+    <section>Services</section>
+    <url>/zapret2/zapret2_tgproxy.php</url>
+  </menu>
 
   <!--
     Register zapret2 as a managed service.
@@ -93,8 +99,7 @@
     <![CDATA[
     // Basic validation: profile must be a known value
     $cfg = zapret2_get_config();
-    $valid_profiles = ['safe', 'default', 'aggressive', 'custom'];
-    if (!in_array($cfg['profile'] ?? 'default', $valid_profiles, true)) {
+    if (!array_key_exists($cfg['profile'] ?? 'default', zapret2_profile_labels())) {
         $input_errors[] = 'Invalid Zapret2 profile.';
     }
     ]]>

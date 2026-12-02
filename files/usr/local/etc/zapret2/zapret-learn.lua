@@ -1,0 +1,438 @@
+-- Remember the strategy circular picked for each hostname or IP.
+-- A bare address is the key when the connection has no domain name,
+-- the same way the orchestrator tracks an UNKNOWN host.
+-- Local, loopback and link-local addresses are not stored.
+-- Loaded after zapret-auto.lua. The file survives a dvtws2 restart.
+-- dvtws2 drops privileges before Lua init, so the state directory
+-- must be writable by that uid (zapret2_prepare_learn_state).
+--
+-- Every connection is appended to the same file as the LUA INIT lines.
+-- dvtws2 closes its own stdout after --daemon, so DLOG from a live
+-- connection never reaches that file. learned.txt only stores a settled strategy.
+
+local Z2_PATH = z2_learn_path or "/usr/local/etc/zapret2/state/learned.txt"
+local Z2_MAIN_LOG = "/var/log/zapret2.log"
+local Z2_MAX = 2000
+
+local function z2_clamp(value, default)
+	local n = tonumber(value)
+	if not n then
+		return default
+	end
+	n = math.floor(n)
+	if n < 1 then
+		return 1
+	end
+	if n > 20 then
+		return 20
+	end
+	return n
+end
+
+-- Defaults match the orchestra program: lock after 3 successes, unlock after 3 failures.
+local Z2_LOCK_OK = z2_clamp(z2_lock_successes, 3)
+local Z2_UNLOCK_FAILS = z2_clamp(z2_unlock_fails, 3)
+local Z2_STRICT = z2_strict ~= false
+local Z2_DISCORD_NOTE = z2_discord_restart ~= false
+local Z2_DISCORD_FAILS = z2_clamp(z2_discord_fails, 3)
+local z2_discord_bad = 0
+
+local z2_learned = {}
+local z2_count = 0
+local z2_write_error = false
+local z2_recent = {}
+local z2_known_said = {}
+
+local function z2_err(msg)
+	if io and io.stderr then
+		io.stderr:write("zapret2-learn: " .. msg .. "\n")
+	end
+end
+
+local function z2_log(msg)
+	local text = "LUA: zapret2-learn: " .. msg
+	if not io or not os or not os.date then
+		z2_err(msg)
+		return
+	end
+	local f, err = io.open(Z2_MAIN_LOG, "a")
+	if not f then
+		if not z2_write_error then
+			z2_write_error = true
+			z2_err("cannot write " .. Z2_MAIN_LOG .. ": " .. tostring(err))
+		end
+		return
+	end
+	z2_write_error = false
+	f:write(os.date("[%Y-%m-%d %H:%M:%S] ") .. text .. "\n")
+	f:close()
+end
+
+-- Same message at most once per interval when there is no connection to pin it to.
+local function z2_log_once(key, msg, interval)
+	local now = (os and os.time and os.time()) or 0
+	local prev = z2_recent[key]
+	if prev and (now - prev) < (interval or 15) then
+		return
+	end
+	z2_recent[key] = now
+	z2_log(msg)
+end
+
+local function z2_is_ip(host)
+	if host:match("^%d+%.%d+%.%d+%.%d+$") then
+		return true
+	end
+	return host:find(":", 1, true) ~= nil
+end
+
+-- True for LAN, loopback and link-local. Every other address, including
+-- multicast such as 239.255.0.0, can be learned.
+local function z2_private_ip(host)
+	local a, b, c, d = host:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+	if a then
+		a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+		if not a or not b or not c or not d or a > 255 or b > 255 or c > 255 or d > 255 then
+			return true
+		end
+		if a == 0 or a == 10 or a == 127 then
+			return true
+		end
+		if a == 169 and b == 254 then
+			return true
+		end
+		if a == 172 and b >= 16 and b <= 31 then
+			return true
+		end
+		if a == 192 and b == 168 then
+			return true
+		end
+		return false
+	end
+	local h = host:lower()
+	if h:find(":", 1, true) == nil or not h:match("^[%x:]+$") then
+		return true
+	end
+	if h == "::1" or h == "0:0:0:0:0:0:0:1" then
+		return true
+	end
+	if h:match("^fe[89ab]%x:") or h:match("^f[cd]%x%x:") then
+		return true
+	end
+	return false
+end
+
+local function z2_valid(askey, host)
+	if type(askey) ~= "string" or type(host) ~= "string" then
+		return false
+	end
+	if not askey:match("^[%w_-]+$") then
+		return false
+	end
+	if z2_is_ip(host) then
+		return not z2_private_ip(host)
+	end
+	if #host < 1 or #host > 253 or not host:match("^[%w_.-]+$") then
+		return false
+	end
+	return true
+end
+
+local function z2_flush()
+	if not io then
+		return false
+	end
+	local tmp = Z2_PATH .. ".tmp"
+	local f, err = io.open(tmp, "w")
+	if not f then
+		if not z2_write_error then
+			z2_write_error = true
+			z2_log("cannot write " .. tmp .. ": " .. tostring(err))
+		end
+		return false
+	end
+	f:write("# zapret2 learned strategies: askey hostname strategy\n")
+	for askey, hosts in pairs(z2_learned) do
+		for host, n in pairs(hosts) do
+			f:write(askey .. " " .. host .. " " .. tostring(n) .. "\n")
+		end
+	end
+	f:close()
+	local renamed, rerr = os.rename(tmp, Z2_PATH)
+	if not renamed then
+		if not z2_write_error then
+			z2_write_error = true
+			z2_log("cannot replace " .. Z2_PATH .. ": " .. tostring(rerr))
+		end
+		return false
+	end
+	z2_write_error = false
+	return true
+end
+
+local function z2_load()
+	if not io then
+		z2_err("io library is missing, strategies stay in memory only")
+		return
+	end
+	local f = io.open(Z2_PATH, "r")
+	if not f then
+		return
+	end
+	for line in f:lines() do
+		local askey, host, num = line:match("^([%w_-]+)%s+([%w_.:%-]+)%s+(%d+)%s*$")
+		local n = tonumber(num)
+		if askey and z2_valid(askey, host) and n and n >= 1 and n <= 16 and z2_count < Z2_MAX then
+			if not z2_learned[askey] then
+				z2_learned[askey] = {}
+			end
+			if not z2_learned[askey][host] then
+				z2_count = z2_count + 1
+			end
+			z2_learned[askey][host] = math.floor(n)
+		end
+	end
+	f:close()
+end
+
+local function z2_ids(desync)
+	if not desync or type(standard_hostkey) ~= "function" then
+		return nil, nil
+	end
+	local hostkey = standard_hostkey(desync)
+	local askey = (desync.arg and desync.arg.key and #desync.arg.key > 0) and desync.arg.key or desync.func_instance
+	return askey, hostkey
+end
+
+local function z2_hrec(askey, hostkey)
+	return autostate and autostate[askey] and autostate[askey][hostkey]
+end
+
+local function z2_crec(desync)
+	return desync and desync.track and desync.track.lua_state and desync.track.lua_state.automate
+end
+
+-- Returns the strategy number already stored for this host, if any.
+local function z2_seed(desync)
+	local askey, hostkey = z2_ids(desync)
+	if not z2_valid(askey, hostkey) then
+		return nil
+	end
+	local saved = z2_learned[askey] and z2_learned[askey][hostkey]
+	if not saved then
+		return nil
+	end
+	autostate = autostate or {}
+	autostate[askey] = autostate[askey] or {}
+	if not autostate[askey][hostkey] then
+		autostate[askey][hostkey] = { nstrategy = saved }
+		z2_log("restored " .. askey .. " " .. hostkey .. " -> " .. tostring(saved))
+	end
+	return autostate[askey][hostkey].nstrategy
+end
+
+local function z2_remember(askey, host, n)
+	n = tonumber(n)
+	if not z2_valid(askey, host) or not n or n < 1 or n > 16 then
+		return
+	end
+	n = math.floor(n)
+	z2_learned[askey] = z2_learned[askey] or {}
+	if z2_learned[askey][host] == n then
+		return
+	end
+	if not z2_learned[askey][host] then
+		if z2_count >= Z2_MAX then
+			z2_log("not saved " .. askey .. " " .. host .. ": list is full (" .. tostring(Z2_MAX) .. ")")
+			return
+		end
+		z2_count = z2_count + 1
+	end
+	z2_learned[askey][host] = n
+	if z2_flush() then
+		z2_log("saved " .. askey .. " " .. host .. " -> " .. tostring(n))
+	end
+end
+
+local function z2_trace(desync, askey, hostkey)
+	-- desync.arg is replaced by the strategy circular just ran, so the
+	-- caller passes the key captured before that call.
+	local crec = z2_crec(desync)
+	if crec and crec.z2_traced then
+		return
+	end
+	if crec then
+		crec.z2_traced = true
+	end
+	local prefix = tostring(askey)
+	if not z2_valid(askey, hostkey) then
+		-- Local addresses are already passed before the orchestrator.
+		-- Stay quiet so a stray 192.168.x.x does not fill the log.
+		if type(hostkey) == "string" and z2_is_ip(hostkey) and z2_private_ip(hostkey) then
+			return
+		end
+		local why
+		if type(hostkey) ~= "string" or hostkey == "" then
+			why = "no hostname"
+		else
+			why = "hostname rejected: " .. hostkey
+		end
+		z2_log_once(prefix .. "|" .. why, prefix .. " " .. why, 60)
+		return
+	end
+	local hrec = z2_hrec(askey, hostkey)
+	local n = hrec and hrec.nstrategy
+	local saved = z2_learned[askey] and z2_learned[askey][hostkey]
+	local known = saved and saved == n
+	local tag = known and "known" or "learning"
+	local msg = askey .. " " .. hostkey .. " strategy " .. tostring(n) .. " (" .. tag .. ")"
+	if known then
+		-- One line per site for the life of this process. A restart prints it again.
+		z2_known_said[askey] = z2_known_said[askey] or {}
+		if z2_known_said[askey][hostkey] then
+			return
+		end
+		z2_known_said[askey][hostkey] = true
+		z2_log(msg)
+		return
+	end
+	if crec then
+		z2_log(msg)
+	else
+		z2_log_once(askey .. "|" .. hostkey .. "|seen", msg, 15)
+	end
+end
+
+local z2_learn_forget
+
+local function z2_note_discord(hostkey, failed)
+	if not Z2_DISCORD_NOTE or type(hostkey) ~= "string" or not hostkey:lower():find("discord", 1, true) then
+		return
+	end
+	if not failed then
+		z2_discord_bad = 0
+		return
+	end
+	z2_discord_bad = z2_discord_bad + 1
+	z2_log("discord fail " .. tostring(z2_discord_bad) .. "/" .. tostring(Z2_DISCORD_FAILS) .. " " .. hostkey)
+	if z2_discord_bad >= Z2_DISCORD_FAILS then
+		z2_log("discord failed " .. tostring(Z2_DISCORD_FAILS) .. " times in a row. Reconnect Discord so the new strategy is used")
+		z2_discord_bad = 0
+	end
+end
+
+local function z2_unlock(askey, hostkey, hrec)
+	local prev = hrec.nstrategy
+	if hrec.ctstrategy and hrec.ctstrategy > 1 then
+		hrec.nstrategy = (hrec.nstrategy % hrec.ctstrategy) + 1
+	end
+	hrec.failure_counter = nil
+	hrec.z2_ok = 0
+	hrec.z2_bad = 0
+	z2_learn_forget(askey, hostkey)
+	if z2_known_said[askey] then
+		z2_known_said[askey][hostkey] = nil
+	end
+	z2_log(askey .. " " .. hostkey .. " unlocked strategy " .. tostring(prev) .. ", re-learning from " .. tostring(hrec.nstrategy))
+end
+
+local function z2_commit(desync, askey, hostkey, before_n)
+	if not z2_valid(askey, hostkey) then
+		return
+	end
+	local hrec = z2_hrec(askey, hostkey)
+	if not hrec or not hrec.nstrategy then
+		return
+	end
+	local saved = z2_learned[askey] and z2_learned[askey][hostkey]
+	-- circular() already moved on after its own failure threshold.
+	-- Drop the saved strategy so the next restart does not pin it again.
+	if before_n and hrec.nstrategy ~= before_n then
+		hrec.z2_ok = 0
+		hrec.z2_bad = 0
+		if saved == before_n then
+			z2_learn_forget(askey, hostkey)
+			if z2_known_said[askey] then
+				z2_known_said[askey][hostkey] = nil
+			end
+		end
+		z2_log(askey .. " " .. hostkey .. " strategy " .. tostring(before_n) .. " -> " .. tostring(hrec.nstrategy) .. " (rotated)")
+		return
+	end
+	local crec = z2_crec(desync)
+	if not crec or crec.z2_judged then
+		return
+	end
+	local failed = crec.failure and true or false
+	-- Strict mode waits until the success detector has seen enough data.
+	if Z2_STRICT and not failed and not (crec.nocheck and not crec.failure) then
+		return
+	end
+	crec.z2_judged = true
+	z2_note_discord(hostkey, failed)
+	if saved == hrec.nstrategy then
+		if failed then
+			hrec.z2_bad = (hrec.z2_bad or 0) + 1
+			z2_log(askey .. " " .. hostkey .. " strategy " .. tostring(hrec.nstrategy) .. " fail " .. tostring(hrec.z2_bad) .. "/" .. tostring(Z2_UNLOCK_FAILS))
+			if hrec.z2_bad >= Z2_UNLOCK_FAILS then
+				z2_unlock(askey, hostkey, hrec)
+			end
+		else
+			hrec.z2_bad = 0
+		end
+		return
+	end
+	if failed then
+		hrec.z2_ok = 0
+		z2_log(askey .. " " .. hostkey .. " strategy " .. tostring(hrec.nstrategy) .. " not counted: this connection failed")
+		return
+	end
+	hrec.z2_ok = (hrec.z2_ok or 0) + 1
+	z2_log(askey .. " " .. hostkey .. " strategy " .. tostring(hrec.nstrategy) .. " pass " .. tostring(hrec.z2_ok) .. "/" .. tostring(Z2_LOCK_OK))
+	if hrec.z2_ok >= Z2_LOCK_OK then
+		z2_remember(askey, hostkey, hrec.nstrategy)
+	end
+end
+
+function z2_learn_forget(askey, host)
+	if not z2_learned[askey] or not z2_learned[askey][host] then
+		return
+	end
+	z2_learned[askey][host] = nil
+	z2_count = z2_count - 1
+	z2_flush()
+end
+
+function z2_learn_selftest()
+	z2_remember("tls", "learn-test.example", 4)
+	local f = io.open(Z2_PATH, "r")
+	local text = f and f:read("*a") or ""
+	if f then
+		f:close()
+	end
+	local ok = text:find("tls learn-test.example 4", 1, true) ~= nil
+	z2_learn_forget("tls", "learn-test.example")
+	z2_log(ok and "selftest ok" or "selftest FAIL")
+end
+
+z2_load()
+
+if type(circular) == "function" then
+	local z2_circular = circular
+	circular = function(ctx, desync)
+		local askey, hostkey = z2_ids(desync)
+		pcall(z2_seed, desync)
+		local before_n = nil
+		if z2_valid(askey, hostkey) then
+			local hrec = z2_hrec(askey, hostkey)
+			before_n = hrec and hrec.nstrategy or nil
+		end
+		local verdict = z2_circular(ctx, desync)
+		pcall(z2_trace, desync, askey, hostkey)
+		pcall(z2_commit, desync, askey, hostkey, before_n)
+		return verdict
+	end
+	z2_log("started, " .. tostring(z2_count) .. " saved strategies, lock " .. tostring(Z2_LOCK_OK) .. ", unlock " .. tostring(Z2_UNLOCK_FAILS) .. (Z2_STRICT and ", strict" or ""))
+else
+	z2_log("circular() is missing, learning is off")
+end

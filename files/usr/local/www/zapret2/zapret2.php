@@ -19,6 +19,7 @@ $pconfig = zapret2_get_config();
 
 $input_errors = [];
 $save_success = false;
+$action_message = '';
 
 // Build list of Host/Network/URL pfSense aliases for the dropdown
 $available_aliases = ['' => gettext('— None (all TCP 80/443 traffic) —')];
@@ -38,19 +39,8 @@ if (is_array($config['aliases']['alias'] ?? null)) {
     }
 }
 
-// Available profiles
-$available_profiles = [
-    'safe'            => 'Safe — multisplit only',
-    'default'         => 'Default — multisplit + fake TLS (recommended)',
-    'multidisorder'   => 'Multidisorder + seqovl — Rostelecom, Beeline, MTS',
-    'fake_disorder'   => 'Fake TLS + multidisorder — regional ISPs',
-    'wssize'          => 'Window size reduction — when fragment methods fail',
-    'fake_aggressive' => 'Fake Aggressive — fake TLS ×15 + multidisorder (stubborn DPI)',
-    'syndata'         => 'SYN Data — alternative when fragmentation is blocked',
-    'wssize_disorder' => 'WSize + Disorder — window size combo with multidisorder',
-    'tls_clone'       => 'TLS Clone — mirrors Client Hello to confuse stateful DPI',
-    'custom'          => 'Custom — specify arguments manually',
-];
+// Available profiles (Flowseal translations + legacy single-strategy profiles)
+$available_profiles = zapret2_profile_labels();
 
 // Handle POST actions
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -79,6 +69,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $discord_udp_enabled  = !empty($_POST['discord_udp_enabled'])  ? 'on' : '';
         $youtube_enabled      = !empty($_POST['youtube_enabled'])      ? 'on' : '';
         $youtube_quic_enabled = !empty($_POST['youtube_quic_enabled']) ? 'on' : '';
+        $orch_count = static function (string $key, int $default): int {
+            $n = (int) ($_POST[$key] ?? $default);
+            if ($n < 1 || $n > 20) {
+                return $default;
+            }
+            return $n;
+        };
         if ($discord_enabled !== 'on') {
             $discord_udp_enabled = '';
         }
@@ -87,7 +84,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         if (empty($input_errors)) {
-            $new_cfg = [
+            $new_cfg = array_merge(zapret2_get_config(), [
                 'enabled'              => !empty($_POST['enabled']) ? 'on' : '',
                 'profile'              => $profile,
                 'divert_port'          => $divert_port,
@@ -98,7 +95,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'discord_udp_enabled'  => $discord_udp_enabled,
                 'youtube_enabled'      => $youtube_enabled,
                 'youtube_quic_enabled' => $youtube_quic_enabled,
-            ];
+                'orch_strict'          => !empty($_POST['orch_strict']) ? 'on' : '',
+                'orch_debug'           => !empty($_POST['orch_debug']) ? 'on' : '',
+                'orch_discord_restart' => !empty($_POST['orch_discord_restart']) ? 'on' : '',
+                'orch_discord_fails'   => $orch_count('orch_discord_fails', 3),
+                'orch_lock_successes'  => $orch_count('orch_lock_successes', 3),
+                'orch_unlock_fails'    => $orch_count('orch_unlock_fails', 3),
+            ]);
 
             zapret2_save_config($new_cfg);
             $pconfig      = $new_cfg;
@@ -108,6 +111,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 zapret2_resync();
             }
         }
+    } elseif ($act === 'update_strategies') {
+        $result = zapret2_orch_update();
+        $action_message = $result['message'];
+        $pconfig = zapret2_get_config();
     } elseif ($act === 'start') {
         zapret2_start();
     } elseif ($act === 'stop') {
@@ -148,11 +155,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         $runner   = __DIR__ . '/zapret2_test_runner.php';
         $phpBin   = '/usr/local/bin/php';
-        $cmd      = $phpBin . ' ' . escapeshellarg($runner)
+        $logFile  = '/tmp/zapret2_task_' . $taskId . '.log';
+        // nohup: php-fpm sends SIGHUP to the request's children when the
+        // AJAX call returns, which killed the runner before the first result.
+        $cmd      = 'nohup ' . $phpBin . ' ' . escapeshellarg($runner)
                   . ' ' . escapeshellarg($taskId)
                   . ' ' . escapeshellarg($testMode)
                   . ' ' . escapeshellarg(json_encode($profilesToTest))
-                  . ' > /dev/null 2>&1 &';
+                  . ' > ' . escapeshellarg($logFile) . ' 2>&1 &';
 
         // Write initial state so poll sees the task immediately
         file_put_contents($taskFile, json_encode([
@@ -224,8 +234,10 @@ $current_divert_port = (int) ($pconfig['divert_port'] ?? ZAPRET2_DIVERT_PORT);
 
 $pgtitle = [gettext('Services'), gettext('Zapret2')];
 $pglinks  = ['', '@self'];
+$shortcut_section = 'zapret2';
 
 include('head.inc');
+zapret2_display_tabs('settings');
 ?>
 
 <script type="text/javascript">
@@ -236,6 +248,13 @@ function toggleCustomProfile() {
     if (el) {
         var row = el.closest('.form-group');
         if (row) { row.style.display = (profile === 'custom') ? '' : 'none'; }
+    }
+    var titles = document.querySelectorAll('.panel-title');
+    for (var i = 0; i < titles.length; i++) {
+        if (titles[i].textContent === 'Orchestrator') {
+            var panel = titles[i].closest('.panel');
+            if (panel) { panel.style.display = (profile === 'fs_orch') ? '' : 'none'; }
+        }
     }
 }
 
@@ -296,6 +315,15 @@ function runHealthCheck() {
 var z2ActiveTaskId   = null;
 var z2PollInterval   = null;
 var z2PollTaskFile   = 'zapret2_active_task';
+var z2ProfileLabels  = <?= json_encode($available_profiles, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP) ?>;
+
+function z2ProfileName(key) {
+    if (!key) { return '...'; }
+    var name = z2ProfileLabels[key] || key;
+    return String(name).replace(/[&<>"']/g, function(c) {
+        return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+    });
+}
 
 function statusBadge(s) {
     var colors = { OK: '#5cb85c', FAIL: '#d9534f', UNSUP: '#777', BLOCKED: '#e67e22' };
@@ -426,7 +454,7 @@ function z2RenderProgress(data) {
     if (!done && !cancelled) {
         html += '<div style="font-size:13px;margin-bottom:6px">'
              + '<i class="fa fa-spinner fa-spin" style="margin-right:5px"></i>'
-             + 'Testing profile <strong>' + (current || '...') + '</strong>'
+             + 'Testing profile <strong>' + z2ProfileName(current || '') + '</strong>'
              + ' &nbsp;·&nbsp; ' + elapsed + 's elapsed</div>';
     } else if (cancelled) {
         html += '<div style="font-size:13px;margin-bottom:6px;color:#e67e22">'
@@ -479,7 +507,7 @@ function renderHttpResults(results, allProfiles, currentProfile) {
 
     (allProfiles || Object.keys(results)).forEach(function(profile) {
         var r = results[profile];
-        html += '<h5 style="margin:16px 0 6px;font-weight:bold">Profile: ' + profile;
+        html += '<h5 style="margin:16px 0 6px;font-weight:bold">' + z2ProfileName(profile);
         if (!r && profile === currentProfile) {
             html += ' <i class="fa fa-spinner fa-spin" style="font-size:12px;color:#888"></i>';
         }
@@ -530,7 +558,7 @@ function renderHttpResults(results, allProfiles, currentProfile) {
 
     if (bestProfile && !currentProfile) {
         html += '<div class="alert alert-success" style="margin-top:12px">'
-             + 'Best profile: <strong>' + bestProfile + '</strong> (' + bestOk + ' OK). '
+             + 'Best profile: <strong>' + z2ProfileName(bestProfile) + '</strong> (' + bestOk + ' OK). '
              + '<a href="#" onclick="document.getElementById(\'profile\').value=\''
              + bestProfile + '\';toggleCustomProfile();return false;">Apply</a></div>';
     }
@@ -543,7 +571,7 @@ function renderDpiResults(results, allProfiles, currentProfile) {
 
     (allProfiles || Object.keys(results)).forEach(function(profile) {
         var r = results[profile];
-        html += '<h5 style="margin:16px 0 6px;font-weight:bold">Profile: ' + profile;
+        html += '<h5 style="margin:16px 0 6px;font-weight:bold">' + z2ProfileName(profile);
         if (!r && profile === currentProfile) {
             html += ' <i class="fa fa-spinner fa-spin" style="font-size:12px;color:#888"></i>';
         }
@@ -588,7 +616,7 @@ function renderDpiResults(results, allProfiles, currentProfile) {
 
     if (bestProfile && !currentProfile) {
         html += '<div class="alert alert-success" style="margin-top:12px">'
-             + 'Best profile: <strong>' + bestProfile + '</strong> (' + bestOk + ' servers passed). '
+             + 'Best profile: <strong>' + z2ProfileName(bestProfile) + '</strong> (' + bestOk + ' servers passed). '
              + '<a href="#" onclick="document.getElementById(\'profile\').value=\''
              + bestProfile + '\';toggleCustomProfile();return false;">Apply</a></div>';
     }
@@ -636,6 +664,10 @@ if (!empty($input_errors)) {
 if ($save_success) {
     print_info_box(gettext('Configuration saved successfully.'), 'success');
 }
+if ($action_message !== '') {
+    $level = str_contains($action_message, 'Не ') || str_contains($action_message, 'не ') ? 'danger' : 'success';
+    print_info_box($action_message, $level);
+}
 
 $form = new Form(false);
 $form->addGlobal(new Form_Input('act', null, 'hidden', 'save', ['id' => 'hidden_act']));
@@ -656,10 +688,96 @@ $section->addInput(new Form_Select(
     $pconfig['profile'] ?? 'default',
     $available_profiles
 ))->setHelp(
-    'Select a bypass strategy. If none work, use <b>Custom</b> and refer to the ' .
-    '<a href="https://github.com/bol-van/zapret2/blob/main/docs/manual.md" target="_blank">zapret2 manual</a> ' .
-    'for available --lua-desync parameters.'
+    'Flowseal presets are translations of ' .
+    '<a href="https://github.com/flowseal/zapret-discord-youtube" target="_blank">zapret-discord-youtube</a> ' .
+    'onto dvtws2: Discord, YouTube, QUIC and voice each get their own strategy. ' .
+    'Start with <b>Flowseal — start here</b>, then ALT10 / ALT11 / Sferum if login works but voice or video does not. ' .
+    'Those presets already include the hostlists and ignore the checkboxes below. ' .
+    'Legacy profiles are a single strategy. Custom arguments: see the ' .
+    '<a href="https://github.com/bol-van/zapret2/blob/main/docs/manual.md" target="_blank">zapret2 manual</a>.'
 );
+
+$form->add($section);
+
+// ---- Orchestrator ----
+$orch = zapret2_orch_settings($pconfig);
+$section = new Form_Section(gettext('Orchestrator'));
+
+$section->addInput(new Form_Checkbox(
+    'orch_strict',
+    gettext('Strict detection'),
+    gettext('Count a success only after enough data has passed'),
+    $orch['strict']
+))->setHelp(gettext(
+    'A connection counts toward a lock after the success detector sees about 8 KB sent or a reply. ' .
+    'An HTTP redirect onto another site counts as a failure. ' .
+    'With this off, a connection that has not failed yet counts immediately. ' .
+    'HTTPS block pages are encrypted, so the router cannot read the page body.'
+));
+
+$section->addInput(new Form_Checkbox(
+    'orch_debug',
+    gettext('Save debug file'),
+    gettext('Write the raw dvtws2 debug stream into the Zapret2 log'),
+    $orch['debug']
+))->setHelp(gettext('The lines go to /var/log/zapret2.log. The file grows quickly. Open it from the Log tab.'));
+
+$section->addInput(new Form_Checkbox(
+    'orch_discord_restart',
+    gettext('Discord fail notice'),
+    gettext('Write a log line after repeated Discord failures'),
+    $orch['discord_restart']
+))->setHelp(gettext(
+    'The Windows program closes and opens the Discord app. This router cannot do that. ' .
+    'After the number of failures below, the log asks you to reconnect Discord so the new strategy is used. ' .
+    'A successful Discord connection resets the count.'
+));
+
+$section->addInput(new Form_Input(
+    'orch_discord_fails',
+    gettext('Discord failures before the notice'),
+    'number',
+    $orch['discord_fails']
+))->setHelp(gettext('How many Discord failures in a row produce the notice. From 1 to 20.'))
+  ->setAttribute('min', '1')
+  ->setAttribute('max', '20');
+
+$section->addInput(new Form_Input(
+    'orch_lock_successes',
+    gettext('Successes for LOCK'),
+    'number',
+    $orch['lock_successes']
+))->setHelp(gettext('Clean connections on the same strategy before it is saved. The orchestra program uses 3.'))
+  ->setAttribute('min', '1')
+  ->setAttribute('max', '20');
+
+$section->addInput(new Form_Input(
+    'orch_unlock_fails',
+    gettext('Errors for AUTO-UNLOCK'),
+    'number',
+    $orch['unlock_fails']
+))->setHelp(gettext('Failed connections of a saved strategy before it is forgotten and the next strategy is tried.'))
+  ->setAttribute('min', '1')
+  ->setAttribute('max', '20');
+
+$orch_sources = zapret2_orch_sources_info();
+$orch_short = zapret2_revision_short($orch_sources['commit']);
+if (!$orch_sources['present'] || $orch_sources['count'] === 0) {
+    $orch_text = 'Пока используются встроенные стратегии.';
+} elseif ($orch_short !== '') {
+    $orch_text = $orch_short
+        . ', взято ' . $orch_sources['kept']
+        . ($orch_sources['date'] !== '' ? (', ' . $orch_sources['date']) : '')
+        . '.';
+} else {
+    $orch_text = 'Скачаны, ревизия неизвестна. Взято ' . $orch_sources['kept'] . '.';
+}
+$section->addInput(new Form_StaticText(
+    'Стратегии',
+    htmlspecialchars($orch_text)
+    . '<div style="margin-top:8px"><button type="button" class="btn btn-default" onclick="submitAction(\'update_strategies\')">Обновить стратегии</button></div>'
+    . '<p class="text-muted" style="margin:8px 0 0">Забирает пресет оркестратора и недостающие blob-файлы. Если список изменился, профиль Orchestrator запущен и сервис работает, Zapret2 перезапускается, а сохранённое обучение сбрасывается.</p>'
+));
 
 $form->add($section);
 
@@ -685,9 +803,9 @@ $section->addInput(new Form_Checkbox(
     gettext('Enable DPI bypass for Discord domains'),
     ($pconfig['discord_enabled'] ?? '') === 'on'
 ))->setHelp(gettext(
-    'Adds a hostlist filter to dvtws2 for Discord domains (discord.com, discordapp.com, ' .
-    'discord.gg, discord.media, etc.). When enabled, overrides Alias mode: all TCP 80/443 ' .
-    'traffic goes to dvtws2 and it filters by domain name.'
+    'Legacy profiles only. Flowseal presets already filter Discord, YouTube, QUIC and voice ' .
+    'by their own hostlists. For a legacy profile, this adds a Discord hostlist and sends ' .
+    'all TCP 80/443 through dvtws2.'
 ));
 
 $section->addInput(new Form_Checkbox(
@@ -802,17 +920,17 @@ print($form);
     </div>
     <div class="panel-body" style="padding:15px 20px">
         <p class="text-muted" style="margin-bottom:14px">
-            <?= gettext('Select profiles and a test mode. Each profile is activated briefly, tested, then your original profile is restored.') ?>
+            <?= gettext('Select profiles and a test mode. Each profile is activated briefly, tested, then your original profile is restored. One profile takes a few minutes. Live traffic is not shown here — watch the IPFW counters on the status panel.') ?>
         </p>
         <div class="row">
             <div class="col-sm-6">
                 <strong><?= gettext('Profiles to test:') ?></strong>
-                <div style="margin-top:8px;column-count:2;column-gap:10px">
+                <div style="margin-top:8px">
                 <?php foreach ($available_profiles as $pkey => $plabel):
                     if ($pkey === 'custom') continue; ?>
                     <div style="margin-bottom:4px"><label style="font-weight:normal;margin:0">
-                        <input type="checkbox" class="profile-test-check" value="<?= htmlspecialchars($pkey) ?>" checked>
-                        <?= htmlspecialchars($pkey) ?>
+                        <input type="checkbox" class="profile-test-check" value="<?= htmlspecialchars($pkey) ?>"<?= $pkey === 'fs_combo' ? ' checked' : '' ?>>
+                        <?= htmlspecialchars($plabel) ?>
                     </label></div>
                 <?php endforeach; ?>
                 </div>

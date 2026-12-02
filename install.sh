@@ -109,6 +109,10 @@ if [ -z "$SKIP_BACKEND" ]; then
     mkdir -p /usr/local/etc/zapret2
     install -m 0644 "$LUA_LIB"    /usr/local/etc/zapret2/zapret-lib.lua
     install -m 0644 "$LUA_ANTIDPI" /usr/local/etc/zapret2/zapret-antidpi.lua
+    LUA_AUTO=$(find "$SRCDIR" -name "zapret-auto.lua" -type f 2>/dev/null | head -1)
+    if [ -f "$LUA_AUTO" ]; then
+        install -m 0644 "$LUA_AUTO" /usr/local/etc/zapret2/zapret-auto.lua
+    fi
     info "Lua files installed: /usr/local/etc/zapret2/"
 fi
 
@@ -122,21 +126,84 @@ install -d /usr/local/share/zapret2
 
 install -m 0644 "$PLUGIN_DIR/files/usr/local/www/zapret2/zapret2.php" \
     /usr/local/www/zapret2/zapret2.php
+install -m 0644 "$PLUGIN_DIR/files/usr/local/www/zapret2/zapret2_tgproxy.php" \
+    /usr/local/www/zapret2/zapret2_tgproxy.php
+install -m 0644 "$PLUGIN_DIR/files/usr/local/www/zapret2/zapret2_tgproxy_log.php" \
+    /usr/local/www/zapret2/zapret2_tgproxy_log.php
+install -m 0644 "$PLUGIN_DIR/files/usr/local/www/zapret2/zapret2_tgproxy_diag.php" \
+    /usr/local/www/zapret2/zapret2_tgproxy_diag.php
+install -m 0644 "$PLUGIN_DIR/files/usr/local/www/zapret2/zapret2_learned.php" \
+    /usr/local/www/zapret2/zapret2_learned.php
+install -m 0644 "$PLUGIN_DIR/files/usr/local/www/zapret2/zapret2_log.php" \
+    /usr/local/www/zapret2/zapret2_log.php
+install -m 0644 "$PLUGIN_DIR/files/usr/local/www/zapret2/zapret2_lists.php" \
+    /usr/local/www/zapret2/zapret2_lists.php
+install -m 0644 "$PLUGIN_DIR/files/usr/local/www/zapret2/zapret2_steer.php" \
+    /usr/local/www/zapret2/zapret2_steer.php
+install -d /usr/local/www/shortcuts
+install -m 0644 "$PLUGIN_DIR/files/usr/local/www/shortcuts/pkg_zapret2.inc" \
+    /usr/local/www/shortcuts/pkg_zapret2.inc
 
 install -m 0644 "$PLUGIN_DIR/files/usr/local/pkg/zapret2/includes/zapret2.inc" \
     /usr/local/pkg/zapret2/includes/zapret2.inc
 
 install -m 0555 "$PLUGIN_DIR/files/usr/local/etc/rc.d/zapret2" \
     /usr/local/etc/rc.d/zapret2
+install -m 0555 "$PLUGIN_DIR/files/usr/local/etc/rc.d/zapret2_tgproxy" \
+    /usr/local/etc/rc.d/zapret2_tgproxy
+install -d /usr/local/etc/newsyslog.conf.d
+install -m 0644 "$PLUGIN_DIR/files/usr/local/etc/newsyslog.conf.d/zapret2.conf" \
+    /usr/local/etc/newsyslog.conf.d/zapret2.conf
+if [ -d /var/etc/newsyslog.conf.d ]; then
+    install -m 0644 "$PLUGIN_DIR/files/usr/local/etc/newsyslog.conf.d/zapret2.conf" \
+        /var/etc/newsyslog.conf.d/zapret2.conf
+fi
 
 install -m 0644 "$PLUGIN_DIR/files/usr/local/etc/zapret2/profiles.conf" \
     /usr/local/etc/zapret2/profiles.conf
+
+install -m 0644 "$PLUGIN_DIR/files/usr/local/etc/zapret2/zapret-learn.lua" \
+    /usr/local/etc/zapret2/zapret-learn.lua
+
+install -d /usr/local/etc/zapret2/blobs /usr/local/etc/zapret2/lists
+install -d /usr/local/share/zapret2/lists
+cp -a "$PLUGIN_DIR/files/usr/local/etc/zapret2/blobs/." /usr/local/etc/zapret2/blobs/
+cp -a "$PLUGIN_DIR/files/usr/local/etc/zapret2/lists/." /usr/local/share/zapret2/lists/
+chmod 644 /usr/local/etc/zapret2/blobs/* /usr/local/share/zapret2/lists/*
+# Live lists are edited in the GUI. A later install must not replace them.
+for list_file in /usr/local/share/zapret2/lists/*; do
+    list_name=$(basename "$list_file")
+    if [ ! -f "/usr/local/etc/zapret2/lists/$list_name" ]; then
+        cp "$list_file" "/usr/local/etc/zapret2/lists/$list_name"
+        chmod 644 "/usr/local/etc/zapret2/lists/$list_name"
+    fi
+done
 
 install -m 0555 "$PLUGIN_DIR/scripts/healthcheck.sh" \
     /usr/local/share/zapret2/healthcheck.sh
 
 install -m 0555 "$PLUGIN_DIR/scripts/configtest.sh" \
     /usr/local/share/zapret2/configtest.sh
+install -m 0555 "$PLUGIN_DIR/scripts/tgproxy-fetch.sh" \
+    /usr/local/share/zapret2/tgproxy-fetch.sh
+install -m 0555 "$PLUGIN_DIR/scripts/orch-strategies-fetch.sh" \
+    /usr/local/share/zapret2/orch-strategies-fetch.sh
+install -m 0555 "$PLUGIN_DIR/scripts/rotate-zapret2-log.sh" \
+    /usr/local/share/zapret2/rotate-zapret2-log.sh
+install -d /usr/local/etc/periodic/hourly
+install -m 0555 "$PLUGIN_DIR/files/usr/local/etc/periodic/hourly/900.zapret2-logrotate" \
+    /usr/local/etc/periodic/hourly/900.zapret2-logrotate
+install -d /usr/local/etc/periodic/daily
+install -m 0555 "$PLUGIN_DIR/files/usr/local/etc/periodic/daily/900.zapret2-lists" \
+    /usr/local/etc/periodic/daily/900.zapret2-lists
+install -m 0755 "$PLUGIN_DIR/files/usr/local/share/zapret2/tgproxy_run.py" \
+    /usr/local/share/zapret2/tgproxy_run.py
+install -d /usr/local/share/zapret2/pycompat
+install -m 0644 "$PLUGIN_DIR/files/usr/local/share/zapret2/pycompat/tgcrypto.py" \
+    /usr/local/share/zapret2/pycompat/tgcrypto.py
+
+install -m 0644 "$PLUGIN_DIR/files/usr/local/share/zapret2/dpi-suite.json" \
+    /usr/local/share/zapret2/dpi-suite.json
 
 # Create log file
 touch /var/log/zapret2.log
@@ -161,6 +228,7 @@ if (!is_array(\$config['installedpackages']['menu'])) {
     \$config['installedpackages']['menu'] = [];
 }
 
+\$changed = false;
 \$found = false;
 foreach (\$config['installedpackages']['menu'] as \$m) {
     if ((\$m['name'] ?? '') === 'Zapret2') { \$found = true; break; }
@@ -172,10 +240,29 @@ if (!\$found) {
         'section'     => 'Services',
         'url'         => '/zapret2/zapret2.php',
     ];
-    write_config('Zapret2: register menu');
-    echo 'Menu registered' . PHP_EOL;
+    echo 'Zapret2 menu registered' . PHP_EOL;
+    \$changed = true;
 } else {
-    echo 'Menu already registered' . PHP_EOL;
+    echo 'Zapret2 menu already registered' . PHP_EOL;
+}
+\$foundTg = false;
+foreach (\$config['installedpackages']['menu'] as \$m) {
+    if ((\$m['name'] ?? '') === 'Telegram Proxy') { \$foundTg = true; break; }
+}
+if (!\$foundTg) {
+    \$config['installedpackages']['menu'][] = [
+        'name'        => 'Telegram Proxy',
+        'tooltiptext' => 'Local MTProxy for Telegram',
+        'section'     => 'Services',
+        'url'         => '/zapret2/zapret2_tgproxy.php',
+    ];
+    echo 'Telegram Proxy menu registered' . PHP_EOL;
+    \$changed = true;
+} else {
+    echo 'Telegram Proxy menu already registered' . PHP_EOL;
+}
+if (!empty(\$changed)) {
+    write_config('Zapret2: register menu');
 }
 zapret2_install();
 echo 'Install hook done' . PHP_EOL;
