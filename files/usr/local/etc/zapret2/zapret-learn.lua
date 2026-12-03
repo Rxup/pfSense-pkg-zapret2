@@ -49,6 +49,9 @@ local z2_count = 0
 local z2_write_error = false
 local z2_recent = {}
 local z2_known_said = {}
+-- Last strategy number already printed for this host. Stops a chatty probe
+-- that never reaches the lock threshold from logging once per connection.
+local z2_trace_said = {}
 
 -- Unsigned distance a-b on the TCP sequence clock.
 local function z2_u32_diff(a, b)
@@ -364,21 +367,19 @@ local function z2_trace(desync, askey, hostkey)
 	local known = saved and saved == n
 	local tag = known and "known" or "learning"
 	local msg = askey .. " " .. hostkey .. " strategy " .. tostring(n) .. " (" .. tag .. ")"
-	if known then
-		-- One line per site for the life of this process. A restart prints it again.
-		z2_known_said[askey] = z2_known_said[askey] or {}
-		if z2_known_said[askey][hostkey] then
-			return
-		end
-		z2_known_said[askey][hostkey] = true
-		z2_log(msg)
+	-- One line per host and strategy for this process. pass/saved/fail still
+	-- log on the connections that actually change the counter. A restart prints
+	-- the line again. A new strategy number prints it again too.
+	z2_trace_said[askey] = z2_trace_said[askey] or {}
+	if z2_trace_said[askey][hostkey] == n then
 		return
 	end
-	if crec then
-		z2_log(msg)
-	else
-		z2_log_once(askey .. "|" .. hostkey .. "|seen", msg, 15)
+	z2_trace_said[askey][hostkey] = n
+	if known then
+		z2_known_said[askey] = z2_known_said[askey] or {}
+		z2_known_said[askey][hostkey] = true
 	end
+	z2_log(msg)
 end
 
 local z2_learn_forget
