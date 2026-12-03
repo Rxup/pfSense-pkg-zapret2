@@ -6,6 +6,8 @@
 #
 # zapret2_tgproxy_enable="YES"
 #
+# Boot entry point is zapret2_tgproxy.sh. pfSense rc.start_packages only runs *.sh.
+#
 
 . /etc/rc.subr
 

@@ -7,6 +7,8 @@
 # Add the following to /etc/rc.conf.local to enable zapret2 on boot:
 #   zapret2_enable="YES"
 #
+# Boot entry point is zapret2.sh. pfSense rc.start_packages only runs *.sh.
+#
 # This script delegates all logic to zapret2.inc (PHP CLI).
 # It only manages start/stop/restart/status/configtest.
 # It will ONLY kill processes whose PIDs are recorded in ZAPRET2_PID_FILE.

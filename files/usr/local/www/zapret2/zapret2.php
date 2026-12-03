@@ -709,8 +709,9 @@ $section->addInput(new Form_Checkbox(
     gettext('Count a success only after enough data has passed'),
     $orch['strict']
 ))->setHelp(gettext(
-    'A connection counts toward a lock after the success detector sees about 8 KB sent or a reply. ' .
-    'An HTTP redirect onto another site counts as a failure. ' .
+    'A connection counts toward a lock after the client acknowledges about 2 KB of server data, ' .
+    'or after about 4 KB sent by the client. pfSense only diverts outbound packets, so success is ' .
+    'read from the client ACK (and from outbound UDP packet counts for QUIC/Discord). ' .
     'With this off, a connection that has not failed yet counts immediately. ' .
     'HTTPS block pages are encrypted, so the router cannot read the page body.'
 ));

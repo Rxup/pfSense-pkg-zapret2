@@ -99,7 +99,9 @@ rmdir /usr/local/pkg/zapret2/includes 2>/dev/null && true
 rmdir /usr/local/pkg/zapret2 2>/dev/null && true
 
 rm -f /usr/local/etc/rc.d/zapret2
+rm -f /usr/local/etc/rc.d/zapret2.sh
 rm -f /usr/local/etc/rc.d/zapret2_tgproxy
+rm -f /usr/local/etc/rc.d/zapret2_tgproxy.sh
 rm -f /usr/local/etc/newsyslog.conf.d/zapret2.conf
 rm -f /var/etc/newsyslog.conf.d/zapret2.conf
 

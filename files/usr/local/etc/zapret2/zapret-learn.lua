@@ -9,10 +9,17 @@
 -- Every connection is appended to the same file as the LUA INIT lines.
 -- dvtws2 closes its own stdout after --daemon, so DLOG from a live
 -- connection never reaches that file. learned.txt only stores a settled strategy.
+--
+-- pfSense only diverts outbound packets. The stock success detector needs either
+-- ~8 KB of client data or a server reply; with --payload=tls_client_hello that
+-- never happens. z2_success_detector / z2_failure_detector lock from client ACK
+-- growth and outbound UDP counts instead, and skip the UDP out/in false failure.
 
 local Z2_PATH = z2_learn_path or "/usr/local/etc/zapret2/state/learned.txt"
 local Z2_MAIN_LOG = "/var/log/zapret2.log"
 local Z2_MAX = 2000
+-- Outbound UDP packets before a strategy counts as a success without replies.
+local Z2_UDP_OK = 8
 
 local function z2_clamp(value, default)
 	local n = tonumber(value)
@@ -42,6 +49,77 @@ local z2_count = 0
 local z2_write_error = false
 local z2_recent = {}
 local z2_known_said = {}
+
+-- Unsigned distance a-b on the TCP sequence clock.
+local function z2_u32_diff(a, b)
+	a = tonumber(a) or 0
+	b = tonumber(b) or 0
+	if type(u32add) == "function" and type(bitand) == "function" then
+		return bitand(u32add(a, -b), 0xFFFFFFFF)
+	end
+	local d = a - b
+	if d < 0 then
+		d = d + 4294967296
+	end
+	return d
+end
+
+-- Used by circular when inbound divert is unavailable (pfSense outbound-only).
+function z2_failure_detector(desync, crec)
+	if desync and desync.dis and desync.dis.udp then
+		-- Stock detector treats "many out, no in" as failure. With only outbound
+		-- divert that is every healthy UDP flow, so never count it.
+		return false
+	end
+	if type(standard_failure_detector) == "function" then
+		return standard_failure_detector(desync, crec)
+	end
+	return false
+end
+
+function z2_success_detector(desync, crec)
+	if type(standard_success_detector) == "function" and standard_success_detector(desync, crec) then
+		return true
+	end
+	if not desync or not desync.outgoing or not crec then
+		return false
+	end
+	local arg = type(standard_detector_defaults) == "function"
+		and standard_detector_defaults(desync.arg or {})
+		or { inseq = 2048 }
+	local need_ack = tonumber(arg.inseq) or 2048
+	if need_ack < 1 then
+		need_ack = 2048
+	end
+
+	if desync.dis and desync.dis.tcp then
+		-- Client ACK advancing past the first seen ACK means the server sent data
+		-- (TLS ServerHello, HTTP body, …) even though those packets never enter dvtws2.
+		local ack = desync.dis.tcp.th_ack
+		if not ack then
+			return false
+		end
+		if not crec.z2_ack0 then
+			crec.z2_ack0 = ack
+			return false
+		end
+		if z2_u32_diff(ack, crec.z2_ack0) >= need_ack then
+			return true
+		end
+		return false
+	end
+
+	if desync.dis and desync.dis.udp then
+		local pos_out = type(pos_get) == "function" and pos_get(desync, "n", false) or 0
+		local need = tonumber(desync.arg and desync.arg.z2_udp_ok) or Z2_UDP_OK
+		if need < 1 then
+			need = Z2_UDP_OK
+		end
+		return pos_out >= need
+	end
+
+	return false
+end
 
 local function z2_err(msg)
 	if io and io.stderr then
@@ -430,9 +508,15 @@ if type(circular) == "function" then
 		local verdict = z2_circular(ctx, desync)
 		pcall(z2_trace, desync, askey, hostkey)
 		pcall(z2_commit, desync, askey, hostkey, before_n)
+		-- Empty client ACKs keep matching a wide out-range forever when the
+		-- client barely sends. Once this connection is decided, leave Lua.
+		local crec = z2_crec(desync)
+		if crec and crec.nocheck and ctx and type(lua_cutoff) == "function" then
+			pcall(lua_cutoff, ctx, true)
+		end
 		return verdict
 	end
-	z2_log("started, " .. tostring(z2_count) .. " saved strategies, lock " .. tostring(Z2_LOCK_OK) .. ", unlock " .. tostring(Z2_UNLOCK_FAILS) .. (Z2_STRICT and ", strict" or ""))
+	z2_log("started, " .. tostring(z2_count) .. " saved strategies, lock " .. tostring(Z2_LOCK_OK) .. ", unlock " .. tostring(Z2_UNLOCK_FAILS) .. (Z2_STRICT and ", strict" or "") .. ", outbound detectors")
 else
 	z2_log("circular() is missing, learning is off")
 end

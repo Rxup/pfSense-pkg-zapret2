@@ -73,6 +73,11 @@ if [ -x /usr/local/bin/dvtws2 ]; then
     fi
 fi
 
+if [ -z "$LOCAL_TARBALL" ] && [ -f "$PLUGIN_DIR/vendor/zapret2-backend.tar.gz" ]; then
+    LOCAL_TARBALL="$PLUGIN_DIR/vendor/zapret2-backend.tar.gz"
+    info "Using bundled backend tarball"
+fi
+
 if [ -z "$SKIP_BACKEND" ]; then
     if [ -n "$LOCAL_TARBALL" ] && [ -f "$LOCAL_TARBALL" ]; then
         info "Using local tarball: $LOCAL_TARBALL"
@@ -149,8 +154,12 @@ install -m 0644 "$PLUGIN_DIR/files/usr/local/pkg/zapret2/includes/zapret2.inc" \
 
 install -m 0555 "$PLUGIN_DIR/files/usr/local/etc/rc.d/zapret2" \
     /usr/local/etc/rc.d/zapret2
+install -m 0555 "$PLUGIN_DIR/files/usr/local/etc/rc.d/zapret2.sh" \
+    /usr/local/etc/rc.d/zapret2.sh
 install -m 0555 "$PLUGIN_DIR/files/usr/local/etc/rc.d/zapret2_tgproxy" \
     /usr/local/etc/rc.d/zapret2_tgproxy
+install -m 0555 "$PLUGIN_DIR/files/usr/local/etc/rc.d/zapret2_tgproxy.sh" \
+    /usr/local/etc/rc.d/zapret2_tgproxy.sh
 install -d /usr/local/etc/newsyslog.conf.d
 install -m 0644 "$PLUGIN_DIR/files/usr/local/etc/newsyslog.conf.d/zapret2.conf" \
     /usr/local/etc/newsyslog.conf.d/zapret2.conf

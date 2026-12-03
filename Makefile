@@ -66,7 +66,9 @@ update:
 	cp files/usr/local/www/shortcuts/pkg_zapret2.inc              "$$STAGE/usr/local/www/shortcuts/pkg_zapret2.inc"; \
 	cp files/usr/local/pkg/zapret2/includes/zapret2.inc  "$$STAGE/usr/local/pkg/zapret2/includes/zapret2.inc"; \
 	cp files/usr/local/etc/rc.d/zapret2                  "$$STAGE/usr/local/etc/rc.d/zapret2"; \
+	cp files/usr/local/etc/rc.d/zapret2.sh               "$$STAGE/usr/local/etc/rc.d/zapret2.sh"; \
 	cp files/usr/local/etc/rc.d/zapret2_tgproxy         "$$STAGE/usr/local/etc/rc.d/zapret2_tgproxy"; \
+	cp files/usr/local/etc/rc.d/zapret2_tgproxy.sh      "$$STAGE/usr/local/etc/rc.d/zapret2_tgproxy.sh"; \
 	cp files/usr/local/etc/newsyslog.conf.d/zapret2.conf "$$STAGE/usr/local/etc/newsyslog.conf.d/zapret2.conf"; \
 	cp files/usr/local/etc/periodic/hourly/900.zapret2-logrotate "$$STAGE/usr/local/etc/periodic/hourly/900.zapret2-logrotate"; \
 	cp files/usr/local/etc/periodic/daily/900.zapret2-lists "$$STAGE/usr/local/etc/periodic/daily/900.zapret2-lists"; \
@@ -86,7 +88,9 @@ update:
 	tar -cf - -C "$$STAGE" usr 2>/dev/null \
 	| ssh $(SSH_OPTS) $(HOST) 'tar -xf - -C / && \
 		chmod 555  /usr/local/etc/rc.d/zapret2 \
-		           /usr/local/etc/rc.d/zapret2_tgproxy && \
+		           /usr/local/etc/rc.d/zapret2.sh \
+		           /usr/local/etc/rc.d/zapret2_tgproxy \
+		           /usr/local/etc/rc.d/zapret2_tgproxy.sh && \
 		chmod 644  /usr/local/www/zapret2/zapret2.php \
 		           /usr/local/www/zapret2/zapret2_learned.php \
 		           /usr/local/www/zapret2/zapret2_log.php \
@@ -140,7 +144,9 @@ check:
 	php -l files/usr/local/pkg/zapret2/includes/zapret2.inc
 	@echo "=== Shell lint ==="
 	sh -n files/usr/local/etc/rc.d/zapret2
+	sh -n files/usr/local/etc/rc.d/zapret2.sh
 	sh -n files/usr/local/etc/rc.d/zapret2_tgproxy
+	sh -n files/usr/local/etc/rc.d/zapret2_tgproxy.sh
 	sh -n scripts/healthcheck.sh
 	sh -n scripts/configtest.sh
 	sh -n scripts/tgproxy-fetch.sh
@@ -149,8 +155,17 @@ check:
 	python3 -m py_compile files/usr/local/share/zapret2/tgproxy_run.py
 	sh -n install.sh
 	sh -n uninstall.sh
+	sh -n scripts/pkg-post-install.sh
+	sh -n scripts/pkg-pre-deinstall.sh
+	php -l scripts/pkg-register.php
+	python3 -m py_compile scripts/build-pkg.py
 	@echo "=== XML ==="
 	xmllint --noout pkg/zapret2.xml 2>/dev/null && echo "zapret2.xml OK" || true
 	@echo "=== All checks passed ==="
 
-.PHONY: install uninstall update check
+# Build dist/*.pkg and the source tarball. Version has no leading v.
+#   make release VERSION=1.2.0
+release:
+	python3 scripts/build-pkg.py $(VERSION)
+
+.PHONY: install uninstall update check release

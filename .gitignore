@@ -4,6 +4,8 @@
 # Temporary install files
 /tmp/
 *.tar.gz
+/dist/
+/vendor/
 
 # Editor
 .idea/

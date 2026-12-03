@@ -17,7 +17,7 @@ Tabs on **Services → Zapret2**: Settings, Lists, Steer, Learned, Log.
 
 ### Settings
 
-- Enable the service and start it on boot (`rc.d`)
+- Enable the service and start it on boot. pfSense only launches `/usr/local/etc/rc.d/*.sh`, so the boot entry points are `zapret2.sh` and `zapret2_tgproxy.sh`
 - Pick a profile and apply it (start / stop / restart)
 - **Health Check** — process, PID file, kernel modules (`ipfw`, `ipdivert`), IPFW rules, host lists
 - **Profile Tester** — briefly activates each selected profile, runs an HTTP/TLS check or a DPI payload check, then restores the profile you had
@@ -29,11 +29,11 @@ Tabs on **Services → Zapret2**: Settings, Lists, Steer, Learned, Log.
 |------|----------------|
 | Flowseal | Translations of [zapret-discord-youtube](https://github.com/flowseal/zapret-discord-youtube) onto `dvtws2`. Discord, YouTube/Google, other TLS, QUIC, and Discord voice each get their own strategy. These presets already carry the host lists. |
 | Zapret2 preset | YouTube and Google first, then everything else, plus a Discord/STUN profile. |
-| Orchestrator | Rotates strategies per site (`circular` on HTTP, TLS, QUIC, and Discord). A strategy is saved after several clean connections and forgotten after several failures. Video CDN names use a fixed strategy before the rotating one. |
+| Orchestrator | Rotates strategies per site (`circular` on HTTP, TLS, QUIC, and Discord). A strategy is saved after several clean connections and forgotten after several failures. Video CDN names use a fixed strategy and are not learned. |
 | Legacy | One strategy for the whole divert (multisplit, fake TLS, multidisorder, window size, SYN data, TLS ClientHello clone). |
 | Custom | Arguments you type, passed through as printable text. |
 
-Orchestrator options (used only by that profile): strict success detection, a debug stream in the log, a Discord failure notice, how many successes lock a strategy, and how many failures forget it. Extra strategies can be downloaded from the Zapret2 UI circular preset (`orch-strategies-fetch.sh`); built-in strategies are used when that file is absent.
+Orchestrator options (used only by that profile): strict success detection, a debug stream in the log, a Discord failure notice, how many successes lock a strategy, and how many failures forget it. Defaults are 3 and 3. What counts as a clean connection is described under **Learned**. Extra strategies can be downloaded from the Zapret2 UI circular preset (`orch-strategies-fetch.sh`); built-in strategies are used when that file is absent.
 
 **Traffic filtering** applies to legacy and custom profiles. Flowseal, the Zapret2 preset, and the Orchestrator ignore these checkboxes and divert a wider port range themselves:
 
@@ -63,7 +63,18 @@ Resolves the lists you pick (My names, Google, Video CDN, Discord) and sends tho
 
 ### Learned
 
-While the Orchestrator profile is selected, the strategy settled for each site or address is stored in `/usr/local/etc/zapret2/state/learned.txt` and shown on the **Learned** tab. Clearing the list forgets every entry and restarts Zapret2. Learning lines are in the log (`zapret2-learn`).
+Only the Orchestrator profile writes this list. Each site or IP address keeps one strategy per channel (HTTP, HTTPS, QUIC, Discord voice) in `/usr/local/etc/zapret2/state/learned.txt`. The file survives a restart. **Clear learning** forgets every entry and restarts Zapret2, so the next connection starts from the first strategy again.
+
+pfSense diverts outbound packets only, so the router never sees the server reply. With strict detection on (the default), a connection counts toward a lock when:
+
+- **TCP** — the client ACK advances by about 2 KB, which means the server sent data, or the client itself sends about 4 KB
+- **QUIC and Discord** — about 8 outbound UDP packets. Missing inbound packets are not treated as a failure
+
+The rewrite strategies still run only on the HTTP request, TLS ClientHello, or QUIC Initial. `circular` watches a wider outbound range so those later packets can be counted, then leaves the flow alone.
+
+A retransmitted request counts as a failure. With strict detection off, a connection that has not failed yet counts immediately. An encrypted block page can still look like a success, because the page body is not readable.
+
+Lines are in the log (`zapret2-learn`). After a restart the first one is `started, N saved strategies, … outbound detectors`. A site that is still being tried logs `pass`; a site that was stored logs `saved`.
 
 ### Log
 
@@ -99,29 +110,50 @@ Messages and media go over WSS. Calls need the SOCKS5 UDP option and an upstream
 
 ## Supported pfSense versions
 
-| pfSense version | Status |
-|-----------------|--------|
-| 2.9.0-RELEASE (CE, amd64) | Tested |
-| 2.7.x (CE) | Should work |
-| 2.6.x (CE) | Should work |
-| 23.09+ (Plus) | Should work |
+amd64 only. Match the package to `pkg config ABI` on the router. `dvtws2` is the prebuilt amd64 binary from the zapret2 release.
 
-amd64 only. The installer checks the architecture and that the box is pfSense; it does not cap the release. 2.6 and 2.7 are FreeBSD 13/14, 2.8 and 2.9 are FreeBSD 15. `dvtws2` is the prebuilt amd64 binary from the zapret2 tarball.
+| pfSense | ABI | Package |
+|---------|-----|---------|
+| 2.9.2 CE | `FreeBSD:16:amd64` | `freebsd16` (tested) |
+| 2.8 CE | `FreeBSD:15:amd64` | `freebsd15` |
+| 2.7 CE | `FreeBSD:14:amd64` | `freebsd14` |
+| 2.6 CE, Plus 23.09+ | older than 14 | `install.sh`, not a `.pkg` |
 
 ## Quick start
 
-```sh
-# On your machine, not on the router
-git clone https://github.com/pdazcom/pfSense-pkg-zapret2
-cd pfSense-pkg-zapret2
+On the router, the FreeBSD 16 package from a release looks like this (`v1.2.0` is the tag):
 
-# Download the zapret2 backend locally and copy the package over SSH
+```sh
+fetch https://github.com/Rxup/pfSense-pkg-zapret2/releases/download/v1.2.0/pfSense-pkg-zapret2-1.2.0-freebsd16.pkg
+pkg add ./pfSense-pkg-zapret2-1.2.0-freebsd16.pkg
+```
+
+Use the `freebsd15` or `freebsd14` file when `pkg config ABI` says 15 or 14. `pkg add` installs `dvtws2`, both Services menu entries, and the boot scripts. Open **Services → Zapret2**, pick a profile (Flowseal "start here" is the usual first try), and click **Apply**.
+
+The same release also has `pfSense-pkg-zapret2-<version>.tar.gz`. That archive already contains the zapret2 backend. Unpack it and run `sh install.sh`.
+
+To install from a git checkout instead:
+
+```sh
+git clone https://github.com/Rxup/pfSense-pkg-zapret2
+cd pfSense-pkg-zapret2
 make install HOST=root@<pfsense-ip>
 ```
 
-Then open **Services → Zapret2**, pick a profile (Flowseal "start here" is the usual first try), and click **Apply**.
+See [INSTALL.md](INSTALL.md) for requirements, what gets copied, and how to check the service. Removal is described in [UNINSTALL.md](UNINSTALL.md). `pkg delete pfSense-pkg-zapret2` drops the menu and the saved settings. An upgrade keeps them.
 
-See [INSTALL.md](INSTALL.md) for requirements, what gets copied, and how to check the service. Removal is described in [UNINSTALL.md](UNINSTALL.md).
+## GitHub releases
+
+`.github/workflows/release.yml` lints PHP and shell on every push and pull request. A package is published when a `v*` tag is pushed, or when the workflow is started by hand.
+
+| Trigger | Release |
+|---------|---------|
+| Tag `v1.2.0` | Release `v1.2.0`, package version `1.2.0` |
+| Manual run | Prerelease `ci-0.0.<run>` |
+
+Each release contains `freebsd14`, `freebsd15`, and `freebsd16` packages, the source tarball with the bundled backend, and `SHA256SUMS`. A hyphen in the tag becomes a dot in the package version (`v1.2.0-rc1` → `1.2.0.rc1`).
+
+`make release VERSION=1.2.0` builds the same files locally into `dist/`.
 
 ## Makefile targets
 
@@ -132,6 +164,7 @@ See [INSTALL.md](INSTALL.md) for requirements, what gets copied, and how to chec
 | `make uninstall HOST=root@<ip>` | Remove the plugin, keep the backend |
 | `make uninstall HOST=root@<ip> UNINSTALL_ARGS=--remove-backend` | Remove the plugin and the backend |
 | `make check` | PHP lint + shell syntax check |
+| `make release VERSION=1.2.0` | Build `dist/*.pkg`, the source tarball, and `SHA256SUMS` |
 
 ## Project structure
 
@@ -140,6 +173,7 @@ pfSense-pkg-zapret2/
 ├── Makefile
 ├── install.sh
 ├── uninstall.sh
+├── .github/workflows/release.yml           — lint, and publish a GitHub release
 ├── pkg/zapret2.xml                         — package manifest, both menu entries
 ├── files/usr/local/www/zapret2/
 │   ├── zapret2.php                         — Settings, health check, profile tester
@@ -152,8 +186,10 @@ pfSense-pkg-zapret2/
 │   ├── zapret2_tgproxy_log.php
 │   └── zapret2_tgproxy_diag.php
 ├── files/usr/local/pkg/zapret2/includes/zapret2.inc
-├── files/usr/local/etc/rc.d/zapret2
+├── files/usr/local/etc/rc.d/zapret2        — service(8) script
+├── files/usr/local/etc/rc.d/zapret2.sh     — boot entry pfSense actually runs
 ├── files/usr/local/etc/rc.d/zapret2_tgproxy
+├── files/usr/local/etc/rc.d/zapret2_tgproxy.sh
 ├── files/usr/local/etc/zapret2/
 │   ├── profiles.conf
 │   ├── zapret-learn.lua                    — Orchestrator memory
@@ -164,7 +200,11 @@ pfSense-pkg-zapret2/
     ├── configtest.sh
     ├── orch-strategies-fetch.sh
     ├── tgproxy-fetch.sh
-    └── rotate-zapret2-log.sh
+    ├── rotate-zapret2-log.sh
+    ├── build-pkg.py                        — release packages and the source tarball
+    ├── pkg-register.php                    — menu registration for pkg add / pkg delete
+    ├── pkg-post-install.sh
+    └── pkg-pre-deinstall.sh
 ```
 
 ## How it works
@@ -177,11 +217,13 @@ Flowseal, the Zapret2 preset, and the Orchestrator:
 ipfw add 100 divert 990 tcp from any to not table(2) 80,443-65535 out ...
 ipfw add 101 divert 990 udp from any to not table(2) 443-65535 out ...
 dvtws2 --lua-init zapret-lib.lua --lua-init zapret-antidpi.lua
-       --lua-init zapret-learn.lua          (Orchestrator)
+       --lua-init zapret-auto.lua --lua-init zapret-learn.lua   (Orchestrator)
        --filter-tcp / --filter-udp / --filter-l7 ...
        --hostlist lists/list-*.txt
        --lua-desync <strategy for that profile>
 ```
+
+Inbound packets are not diverted. The Orchestrator therefore decides success from outbound evidence: client ACK growth on TCP, and outbound packet counts on QUIC and Discord.
 
 Legacy and custom profiles divert TCP 80 and 443, and add UDP 443 or UDP 50000–65535 only when the matching checkbox is on. With both host lists off, an alias limits TCP to IPFW table 1.
 

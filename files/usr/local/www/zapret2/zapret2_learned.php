@@ -61,7 +61,7 @@ $confirm = json_encode(gettext('Forget every learned site and restart Zapret2?')
             <p><em><?= gettext('Learning runs only while the Orchestrator profile is selected.') ?></em></p>
         <?php endif; ?>
         <?php if ($learned === []): ?>
-            <p><em><?= gettext('Nothing learned yet. A site or an IP address is saved after the configured number of clean connections. Reload this page after opening a site.') ?></em></p>
+            <p><em><?= gettext('Nothing learned yet. A site or an IP address is saved after the configured number of clean connections (client ACK of server data, or enough outbound UDP). Open a few sites, then check the log for pass/saved lines.') ?></em></p>
         <?php else: ?>
             <table class="table table-striped table-condensed" style="margin-bottom:12px">
                 <thead>

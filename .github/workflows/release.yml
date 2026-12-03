@@ -1,0 +1,93 @@
+name: Package
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install checkers
+        run: sudo apt-get update && sudo apt-get install -y php-cli python3 libxml2-utils
+      - name: Lint PHP and shell
+        run: make check
+
+  release:
+    needs: check
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build package
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -eu
+          if [ "$REF_TYPE" = "tag" ]; then
+            version="${REF_NAME#v}"
+            version="${version//-/.}"
+          else
+            version="0.0.${RUN_NUMBER}"
+          fi
+          python3 scripts/build-pkg.py "$version"
+          printf '%s\n' "$version" > dist/VERSION
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          version=$(cat dist/VERSION)
+          if [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+            prerelease_flag=""
+          else
+            tag="ci-${version}"
+            prerelease_flag="--prerelease"
+          fi
+          notes=$(mktemp)
+          cat > "$notes" <<EOF
+          ## Install
+
+          pfSense 2.9.2 on this tree is FreeBSD 16. Check the ABI with \`pkg config ABI\`.
+
+          \`\`\`sh
+          fetch https://github.com/${REPO}/releases/download/${tag}/pfSense-pkg-zapret2-${version}-freebsd16.pkg
+          pkg add ./pfSense-pkg-zapret2-${version}-freebsd16.pkg
+          \`\`\`
+
+          | pfSense | ABI | File |
+          |---|---|---|
+          | 2.7 | FreeBSD 14 | \`pfSense-pkg-zapret2-${version}-freebsd14.pkg\` |
+          | 2.8 | FreeBSD 15 | \`pfSense-pkg-zapret2-${version}-freebsd15.pkg\` |
+          | 2.9 | FreeBSD 16 | \`pfSense-pkg-zapret2-${version}-freebsd16.pkg\` |
+
+          \`pkg add\` installs dvtws2, the Services menu, and the rc scripts. Open **Services → Zapret2** and click **Apply**.
+
+          \`pfSense-pkg-zapret2-${version}.tar.gz\` is the shell installer with the zapret2 backend already bundled. Unpack it and run \`sh install.sh\`.
+          EOF
+          if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/pfSense-pkg-zapret2-* dist/SHA256SUMS \
+              --repo "$REPO" --clobber
+            gh release edit "$tag" --repo "$REPO" --notes-file "$notes"
+          else
+            gh release create "$tag" dist/pfSense-pkg-zapret2-* dist/SHA256SUMS \
+              --repo "$REPO" \
+              --title "$tag" \
+              --notes-file "$notes" \
+              $prerelease_flag
+          fi

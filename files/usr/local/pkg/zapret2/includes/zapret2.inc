@@ -567,8 +567,12 @@ function zapret2_orchestrator_argv(): array
     $skipExclude = zapret2_list_arg('--hostlist-exclude', 'list-exclude.txt');
     $video = zapret2_list_arg('--hostlist', 'list-googlevideo.txt');
     // key= splits the memory of http/tls/quic/discord so a restart restores the right one.
+    // pfSense diverts outbound only, so circular must see post-hello packets and use
+    // z2_* detectors that can lock from client ACKs / UDP out counts without replies.
     $circular = static function (string $key): string {
-        return '--lua-desync=circular:fails=5:time=60:retrans=3:maxseq=8192:inseq=2048:key=' . $key;
+        return '--lua-desync=circular:fails=5:time=60:retrans=3:maxseq=4096:inseq=2048:udp_out=0'
+            . ':success_detector=z2_success_detector:failure_detector=z2_failure_detector'
+            . ':key=' . $key;
     };
 
     return array_merge(
@@ -586,10 +590,11 @@ function zapret2_orchestrator_argv(): array
         '--new',
         '--filter-udp=443-65535', $exclude, '--lua-desync=pass',
         '--new',
-        // HTTP. circular remembers the working strategy for each hostname.
+        // HTTP. circular watches the stream; only the strategies stay on http_req.
         '--filter-tcp=80', '--filter-l7=http', $skipExclude,
-        '--out-range=-d10', '--payload=http_req',
+        '--out-range=-s34228',
         $circular('http'),
+        '--out-range=-d10', '--payload=http_req',
         ],
         zapret2_orch_channel('http'),
         [
@@ -604,9 +609,12 @@ function zapret2_orchestrator_argv(): array
         // No hostlist here. A Chrome ClientHello is larger than one packet, and the
         // name is only known at the end. A hostlist filter lets the first packet
         // out untouched, so DPI sees googlevideo before any strategy runs.
+        // circular keeps a wide out-range so ACK growth after the hello can lock;
+        // strategies below still only rewrite tls_client_hello.
         '--filter-tcp=443-65535', '--filter-l7=tls',
-        '--in-range=-s5556', '--out-range=-d10', '--payload=tls_client_hello',
+        '--out-range=-s34228',
         $circular('tls'),
+        '--out-range=-d10', '--payload=tls_client_hello',
         ],
         zapret2_orch_channel('tls'),
         [
@@ -614,13 +622,16 @@ function zapret2_orchestrator_argv(): array
         '--filter-udp=443-65535', '--filter-l7=quic', $video, '--payload=quic_initial',
         '--lua-desync=fake:blob=quic_google:repeats=11',
         '--new',
-        '--filter-udp=443-65535', '--filter-l7=quic', '--payload=quic_initial',
+        '--filter-udp=443-65535', '--filter-l7=quic',
+        '--out-range=-n32',
         $circular('quic'),
+        '--payload=quic_initial',
         ],
         zapret2_orch_channel('quic'),
         [
         '--new',
         '--filter-udp=19294-19344,50000-65535', '--filter-l7=discord,stun',
+        '--out-range=-n32',
         $circular('discord'),
         ],
         zapret2_orch_channel('discord')
