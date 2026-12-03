@@ -2,7 +2,7 @@
 
 **Status: experimental**
 
-A pfSense GUI package for [zapret2](https://github.com/bol-van/zapret2), a DPI bypass tool. On FreeBSD/pfSense the engine is `dvtws2` (a divert-socket program). `nfqws` and `tpws` are Linux-only and are not used here.
+A pfSense GUI package for [zapret2](https://github.com/bol-van/zapret2) v1.0.8, a DPI bypass tool. On FreeBSD/pfSense the engine is `dvtws2` (a divert-socket program). `nfqws` and `tpws` are Linux-only and are not used here. `install.sh` replaces `dvtws2` and the bundled Lua files when the installed engine is not v1.0.8.
 
 The package adds two menu entries:
 
@@ -29,11 +29,13 @@ Tabs on **Services → Zapret2**: Settings, Lists, Steer, Learned, Log.
 |------|----------------|
 | Flowseal | Translations of [zapret-discord-youtube](https://github.com/flowseal/zapret-discord-youtube) onto `dvtws2`. Discord, YouTube/Google, other TLS, QUIC, and Discord voice each get their own strategy. These presets already carry the host lists. |
 | Zapret2 preset | YouTube and Google first, then everything else, plus a Discord/STUN profile. |
-| Orchestrator | Rotates strategies per site (`circular` on HTTP, TLS, QUIC, and Discord). A strategy is saved after several clean connections and forgotten after several failures. Video CDN names use a fixed strategy and are not learned. |
+| Orchestrator | Rotates strategies per site (`circular` on HTTP, TLS, QUIC, and Discord). A strategy is saved after several clean connections and forgotten after several failures. Video CDN names use YouTube WS (`wssize` on the SYN, then `multidisorder`) and are not learned. |
 | Legacy | One strategy for the whole divert (multisplit, fake TLS, multidisorder, window size, SYN data, TLS ClientHello clone). |
 | Custom | Arguments you type, passed through as printable text. |
 
-Orchestrator options (used only by that profile): strict success detection, a debug stream in the log, a Discord failure notice, how many successes lock a strategy, and how many failures forget it. Defaults are 3 and 3. What counts as a clean connection is described under **Learned**. Extra strategies are downloaded by `orch-strategies-fetch.sh`: the Zapret2 UI circular preset, plus Flowseal 2.0 lines `dvtws2` can run (ALT14, updated QUIC, YouTube WS for the video CDN). Built-in strategies are used when that file is absent. The bundled engine is zapret2 v1.0.8.
+Orchestrator options (used only by that profile): strict success detection, a debug stream in the log, a Discord failure notice, how many successes lock a strategy, and how many failures forget it. Defaults are 3 and 3. What counts as a clean connection is described under **Learned**.
+
+**Update strategies** runs `orch-strategies-fetch.sh`. It downloads the Zapret2 UI circular preset and the Flowseal 2.0.0-rc3 bats (ALT, ALT4, ALT5, ALT11, ALT13, ALT14, FAKE TLS AUTO). A line is kept only when `dvtws2` already implements that function (`fake`, `multisplit`, `udplen`, `pktmod`, and the other stock verbs). Windows-only Lua such as `wssize_compensate` and `quic_upgrade` is dropped, and a profile that uses one of those is dropped with it. Blob files come from the zapret2 v1.0.8 `files/fake` tree, Zapret2UI, and the Flowseal `bin/` directory. Until that file exists, the Orchestrator uses the built-in strategies and the old video-CDN fake. If the downloaded list changes, saved learning is cleared and a running Orchestrator is restarted.
 
 **Traffic filtering** applies to legacy and custom profiles. Flowseal, the Zapret2 preset, and the Orchestrator ignore these checkboxes and divert a wider port range themselves:
 
@@ -52,7 +54,7 @@ Host lists that `dvtws2` reads, edited under **Lists**:
 | Exclusions | Names Zapret does not touch. A name covers its subdomains. Can be replaced from a downloaded list (manual, daily, or weekly). Names you add are appended again after a download. |
 | My names | Take the YouTube strategy in Flowseal and preset profiles. Also included when a legacy profile is limited to YouTube or Discord. |
 | Google | YouTube and Google names for the YouTube part of Flowseal and the preset. |
-| Video CDN | Fixed strategy in the Orchestrator, before the rotating one. |
+| Video CDN | YouTube WS in the Orchestrator, before the rotating strategy. Without a downloaded list this is a google fake plus a split. |
 | Discord | Discord names. Voice and video use UDP ports and do not depend on this list. |
 
 ### Steer
@@ -121,11 +123,11 @@ amd64 only. Match the package to `pkg config ABI` on the router. `dvtws2` is the
 
 ## Quick start
 
-On the router, the FreeBSD 16 package from a release looks like this (`v1.2.0` is the tag):
+On the router, the FreeBSD 16 package from a release looks like this (`v1.3.0` is the tag):
 
 ```sh
-fetch https://github.com/Rxup/pfSense-pkg-zapret2/releases/download/v1.2.0/pfSense-pkg-zapret2-1.2.0-freebsd16.pkg
-pkg add ./pfSense-pkg-zapret2-1.2.0-freebsd16.pkg
+fetch https://github.com/Rxup/pfSense-pkg-zapret2/releases/download/v1.3.0/pfSense-pkg-zapret2-1.3.0-freebsd16.pkg
+pkg add ./pfSense-pkg-zapret2-1.3.0-freebsd16.pkg
 ```
 
 Use the `freebsd15` or `freebsd14` file when `pkg config ABI` says 15 or 14. `pkg add` installs `dvtws2`, both Services menu entries, and the boot scripts. Open **Services → Zapret2**, pick a profile (Flowseal "start here" is the usual first try), and click **Apply**.
@@ -148,23 +150,23 @@ See [INSTALL.md](INSTALL.md) for requirements, what gets copied, and how to chec
 
 | Trigger | Release |
 |---------|---------|
-| Tag `v1.2.0` | Release `v1.2.0`, package version `1.2.0` |
+| Tag `v1.3.0` | Release `v1.3.0`, package version `1.3.0` |
 | Manual run | Prerelease `ci-0.0.<run>` |
 
-Each release contains `freebsd14`, `freebsd15`, and `freebsd16` packages, the source tarball with the bundled backend, and `SHA256SUMS`. A hyphen in the tag becomes a dot in the package version (`v1.2.0-rc1` → `1.2.0.rc1`).
+Each release contains `freebsd14`, `freebsd15`, and `freebsd16` packages, the source tarball with the bundled zapret2 v1.0.8 backend, and `SHA256SUMS`. A hyphen in the tag becomes a dot in the package version (`v1.3.0-rc1` → `1.3.0.rc1`).
 
-`make release VERSION=1.2.0` builds the same files locally into `dist/`.
+`make release VERSION=1.3.0` builds the same files locally into `dist/`.
 
 ## Makefile targets
 
 | Target | Description |
 |--------|-------------|
-| `make install HOST=root@<ip>` | Full install: backend tarball + plugin |
+| `make install HOST=root@<ip>` | Full install: zapret2 v1.0.8 tarball + plugin. Replaces `dvtws2` when the installed engine is older |
 | `make update HOST=root@<ip>` | Plugin files only (no backend re-download) |
 | `make uninstall HOST=root@<ip>` | Remove the plugin, keep the backend |
 | `make uninstall HOST=root@<ip> UNINSTALL_ARGS=--remove-backend` | Remove the plugin and the backend |
 | `make check` | PHP lint + shell syntax check |
-| `make release VERSION=1.2.0` | Build `dist/*.pkg`, the source tarball, and `SHA256SUMS` |
+| `make release VERSION=1.3.0` | Build `dist/*.pkg`, the source tarball, and `SHA256SUMS` |
 
 ## Project structure
 
