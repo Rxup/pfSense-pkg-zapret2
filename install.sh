@@ -28,7 +28,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-ZAPRET2_VERSION="v0.9.5.2"
+ZAPRET2_VERSION="v1.0.8"
 ZAPRET2_URL="https://github.com/bol-van/zapret2/releases/download/${ZAPRET2_VERSION}/zapret2-${ZAPRET2_VERSION}.tar.gz"
 
 PLUGIN_DIR="$(cd "$(dirname "$0")"; pwd)"
@@ -62,14 +62,16 @@ section "Installing zapret2 backend (${ZAPRET2_VERSION})"
 TMPDIR=$(mktemp -d /tmp/zapret2-install.XXXXXX)
 trap 'rm -rf "$TMPDIR"' EXIT
 
+BACKEND_STAMP="/usr/local/share/zapret2/backend.version"
 if [ -x /usr/local/bin/dvtws2 ]; then
     EXISTING_VER=$(/usr/local/bin/dvtws2 --version 2>/dev/null | head -1 || echo "unknown")
+    STAMPED=$(cat "$BACKEND_STAMP" 2>/dev/null || echo "")
     info "dvtws2 already installed: $EXISTING_VER"
-    if [ "$FORCE" -eq 0 ]; then
-        info "Skipping backend download (use --force to reinstall)"
+    if [ "$FORCE" -eq 0 ] && [ "$STAMPED" = "$ZAPRET2_VERSION" ]; then
+        info "Backend ${ZAPRET2_VERSION} already installed (use --force to reinstall)"
         SKIP_BACKEND=1
     else
-        info "Reinstalling backend (--force)"
+        info "Installing backend ${ZAPRET2_VERSION}"
     fi
 fi
 
@@ -119,6 +121,8 @@ if [ -z "$SKIP_BACKEND" ]; then
         install -m 0644 "$LUA_AUTO" /usr/local/etc/zapret2/zapret-auto.lua
     fi
     info "Lua files installed: /usr/local/etc/zapret2/"
+    mkdir -p /usr/local/share/zapret2
+    printf '%s\n' "$ZAPRET2_VERSION" > "$BACKEND_STAMP"
 fi
 
 # ---- Install plugin files ----

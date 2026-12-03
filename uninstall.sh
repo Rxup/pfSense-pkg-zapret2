@@ -180,6 +180,7 @@ echo 'pfSense config updated' . PHP_EOL;
 if [ "$REMOVE_BACKEND" -eq 1 ]; then
     section "Removing zapret2 backend"
     rm -f /usr/local/bin/dvtws2
+    rm -f /usr/local/share/zapret2/backend.version
     rm -f /usr/local/etc/zapret2/zapret-lib.lua
     rm -f /usr/local/etc/zapret2/zapret-antidpi.lua
     rm -f /usr/local/etc/zapret2/profiles.conf

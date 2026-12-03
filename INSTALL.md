@@ -66,7 +66,7 @@ make install HOST=root@192.168.1.1
 ```
 
 The installer will:
-- Download `zapret2-v0.9.5.2.tar.gz` from GitHub releases (cached in `/tmp/` after first run)
+- Download `zapret2-v1.0.8.tar.gz` from GitHub releases (cached in `/tmp/` after first run)
 - Extract and copy `dvtws2` binary to `/usr/local/bin/dvtws2`
 - Copy Lua strategy files to `/usr/local/etc/zapret2/`
 - Install plugin files to standard pfSense paths
@@ -76,7 +76,7 @@ The installer will:
 To reinstall/upgrade the backend binary:
 
 ```sh
-make install HOST=root@192.168.1.1   # skips backend if already installed
+make install HOST=root@192.168.1.1   # upgrades dvtws2 when the pinned version differs
 # Force re-install of dvtws2:
 ssh root@192.168.1.1 'sh /tmp/pfSense-pkg-zapret2/install.sh --force'
 ```

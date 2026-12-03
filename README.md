@@ -33,7 +33,7 @@ Tabs on **Services → Zapret2**: Settings, Lists, Steer, Learned, Log.
 | Legacy | One strategy for the whole divert (multisplit, fake TLS, multidisorder, window size, SYN data, TLS ClientHello clone). |
 | Custom | Arguments you type, passed through as printable text. |
 
-Orchestrator options (used only by that profile): strict success detection, a debug stream in the log, a Discord failure notice, how many successes lock a strategy, and how many failures forget it. Defaults are 3 and 3. What counts as a clean connection is described under **Learned**. Extra strategies can be downloaded from the Zapret2 UI circular preset (`orch-strategies-fetch.sh`); built-in strategies are used when that file is absent.
+Orchestrator options (used only by that profile): strict success detection, a debug stream in the log, a Discord failure notice, how many successes lock a strategy, and how many failures forget it. Defaults are 3 and 3. What counts as a clean connection is described under **Learned**. Extra strategies are downloaded by `orch-strategies-fetch.sh`: the Zapret2 UI circular preset, plus Flowseal 2.0 lines `dvtws2` can run (ALT14, updated QUIC, YouTube WS for the video CDN). Built-in strategies are used when that file is absent. The bundled engine is zapret2 v1.0.8.
 
 **Traffic filtering** applies to legacy and custom profiles. Flowseal, the Zapret2 preset, and the Orchestrator ignore these checkboxes and divert a wider port range themselves:
 

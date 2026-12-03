@@ -5,7 +5,7 @@ PLUGIN_DIR != pwd
 HOST ?=
 SSH_OPTS ?=
 
-ZAPRET2_VERSION ?= v0.9.5.2
+ZAPRET2_VERSION ?= v1.0.8
 ZAPRET2_TARBALL = /tmp/zapret2-$(ZAPRET2_VERSION).tar.gz
 ZAPRET2_URL = https://github.com/bol-van/zapret2/releases/download/$(ZAPRET2_VERSION)/zapret2-$(ZAPRET2_VERSION).tar.gz
 

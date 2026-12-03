@@ -777,7 +777,7 @@ $section->addInput(new Form_StaticText(
     'Стратегии',
     htmlspecialchars($orch_text)
     . '<div style="margin-top:8px"><button type="button" class="btn btn-default" onclick="submitAction(\'update_strategies\')">Обновить стратегии</button></div>'
-    . '<p class="text-muted" style="margin:8px 0 0">Забирает пресет оркестратора и недостающие blob-файлы. Если список изменился, профиль Orchestrator запущен и сервис работает, Zapret2 перезапускается, а сохранённое обучение сбрасывается.</p>'
+    . '<p class="text-muted" style="margin:8px 0 0">Забирает пресет оркестратора, стратегии Flowseal 2.0 (ALT14, QUIC, YouTube WS) и недостающие blob-файлы. Если список изменился, профиль Orchestrator запущен и сервис работает, Zapret2 перезапускается, а сохранённое обучение сбрасывается.</p>'
 ));
 
 $form->add($section);

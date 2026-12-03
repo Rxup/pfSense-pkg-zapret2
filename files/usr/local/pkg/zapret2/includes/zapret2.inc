@@ -599,12 +599,11 @@ function zapret2_orchestrator_argv(): array
         zapret2_orch_channel('http'),
         [
         '--new',
-        // Video CDN. The youtube.com page opens with the rotating strategy, but a
-        // googlevideo ClientHello is dropped. Fake a google hello, then split the real one.
-        '--filter-tcp=443-65535', '--filter-l7=tls', $video,
-        '--out-range=-d10', '--payload=tls_client_hello',
-        '--lua-desync=fake:blob=tls_google:tcp_md5:tcp_seq=-10000:repeats=6',
-        '--lua-desync=multidisorder:pos=1,midsld',
+        // Video CDN. The youtube.com page uses the rotating strategy. A downloaded
+        // list pins googlevideo to YouTube WS; otherwise a google fake and a split.
+        ],
+        zapret2_orch_video_argv($video),
+        [
         '--new',
         // No hostlist here. A Chrome ClientHello is larger than one packet, and the
         // name is only known at the end. A hostlist filter lets the first packet
@@ -636,6 +635,40 @@ function zapret2_orchestrator_argv(): array
         ],
         zapret2_orch_channel('discord')
     );
+}
+
+function zapret2_orch_video_argv(string $video): array
+{
+    // YouTube WS rewrites the SYN window, then the ClientHello. filter-l7=tls
+    // hides the SYN, because the handshake is not known yet. The host list and
+    // ipcache still limit this profile to video CDN names.
+    $syn = [];
+    $hello = [];
+    foreach (zapret2_orch_channel('video') as $line) {
+        if (str_starts_with($line, '--lua-desync=wssize')) {
+            $syn[] = $line;
+        } else {
+            $hello[] = $line;
+        }
+    }
+    if ($syn === [] && $hello === []) {
+        $hello = [
+            '--lua-desync=fake:blob=tls_google:tcp_md5:tcp_seq=-10000:repeats=6',
+            '--lua-desync=multidisorder:pos=1,midsld',
+        ];
+    }
+    $argv = ['--filter-tcp=443-65535', $video, '--out-range=-d10'];
+    if ($syn === []) {
+        array_splice($argv, 1, 0, ['--filter-l7=tls']);
+    }
+    foreach ($syn as $line) {
+        $argv[] = $line;
+    }
+    $argv[] = '--payload=tls_client_hello';
+    foreach ($hello as $line) {
+        $argv[] = $line;
+    }
+    return $argv;
 }
 
 function zapret2_orch_builtin_strategies(): array
@@ -678,14 +711,14 @@ function zapret2_orch_strategy_ok(string $line): bool
     }
     return in_array($match[1], [
         'fake', 'multisplit', 'multidisorder', 'fakedsplit', 'hostfakesplit',
-        'syndata', 'wssize', 'pass', 'send',
+        'syndata', 'wssize', 'pass', 'send', 'udplen', 'pktmod', 'fakeddisorder',
     ], true);
 }
 
 function zapret2_orch_read_strategies(): array
 {
     $out = [
-        'http' => [], 'tls' => [], 'quic' => [], 'discord' => [], 'blobs' => [],
+        'http' => [], 'tls' => [], 'quic' => [], 'discord' => [], 'video' => [], 'blobs' => [],
     ];
     if (!is_file(ZAPRET2_ORCH_STRATEGIES)) {
         return $out;
@@ -701,7 +734,7 @@ function zapret2_orch_read_strategies(): array
         if ($line === '' || $line[0] === '#') {
             continue;
         }
-        if (preg_match('/^\[(http|tls|quic|discord|blobs)]$/', $line, $match)) {
+        if (preg_match('/^\[(http|tls|quic|discord|video|blobs)]$/', $line, $match)) {
             $section = $match[1];
             continue;
         }

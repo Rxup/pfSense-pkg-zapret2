@@ -1,16 +1,21 @@
 #!/bin/sh
 #
-# Download the Zapret2 UI orchestrator preset and keep the lines dvtws2
-# can run. Blob files named by the preset are fetched from the engine
-# release and from Zapret2UI. The previous strategy file is left in place
-# until the new one is complete.
+# Download the Zapret2 UI orchestrator preset and the Flowseal 2.0
+# strategies, and keep the lines dvtws2 can run. Blob files named by
+# those strategies are fetched from the engine release, from Zapret2UI,
+# and from the Flowseal bin directory. The previous strategy file is
+# left in place until the new one is complete.
 #
 # Upstream preset:
 #   zapretgui  src/presets/builtin/winws2/Default (circular).txt
 #   forge first, then the GitHub mirror when the forge connection is reset
+# Flowseal bats (stock verbs only; custom Lua such as quic_upgrade is dropped):
+#   Flowseal/zapret-discord-youtube 2.0.0-rc3  general (ALT*).bat
+# Video CDN is the Flowseal YouTube WS default: wssize 1:1, then multidisorder.
 # Blob bytes:
-#   bol-van/zapret2 v0.9.5.2 files/fake/
+#   bol-van/zapret2 v1.0.8 files/fake/
 #   Asterlike/zapret2UI Assets/flowseal/
+#   Flowseal/zapret-discord-youtube 2.0.0-rc3 bin/
 #
 # Optional test overrides: ORCH_PRESET_FILE, ORCH_BLOB_DIR, ORCH_STATE_DIR.
 #
@@ -22,8 +27,12 @@ REPO_GITHUB="https://github.com/zapret-discordyoutube/zapretgui.git"
 RAW_FORGE="https://cwdnvtsqdc.zapret.moe/zapretdiscordyoutube/zapretgui/raw/branch/main/src/presets/builtin/winws2/Default%20(circular).txt"
 RAW_GITHUB="https://raw.githubusercontent.com/zapret-discordyoutube/zapretgui/main/src/presets/builtin/winws2/Default%20(circular).txt"
 PRESET_REL="src/presets/builtin/winws2/Default (circular).txt"
-FAKE_URL="https://raw.githubusercontent.com/bol-van/zapret2/v0.9.5.2/files/fake"
+FAKE_URL="https://raw.githubusercontent.com/bol-van/zapret2/v1.0.8/files/fake"
 FLOW_URL="https://raw.githubusercontent.com/Asterlike/zapret2UI/main/Assets/flowseal"
+FLOWSEAL_REF="2.0.0-rc3"
+FLOWSEAL_RAW="https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/${FLOWSEAL_REF}"
+# Verbs implemented by zapret-antidpi.lua in the pinned zapret2 release.
+VERBS='fake|multisplit|multidisorder|fakedsplit|hostfakesplit|syndata|wssize|pass|send|udplen|pktmod|fakeddisorder'
 BLOB_DIR="${ORCH_BLOB_DIR:-/usr/local/etc/zapret2/blobs}"
 STATE_DIR="${ORCH_STATE_DIR:-/usr/local/etc/zapret2/state}"
 MAX_BLOB=65536
@@ -154,6 +163,134 @@ BEGIN { reset_profile() }
 END { flush_profile() }
 ' "$WORK/preset.txt" > "$WORK/scan.txt"
 
+append_flowseal() {
+    if ! curl -fsSL --max-time 60 -o "$WORK/blobs.lua" "${FLOWSEAL_RAW}/lua/blobs.lua"; then
+        echo "Flowseal blobs were not downloaded; orchestrator preset only" >&2
+        return 0
+    fi
+    awk -F '"' '
+        $2 ~ /^[A-Za-z0-9._-]+\.bin$/ {
+            name = $1
+            sub(/^[[:space:]]*/, "", name)
+            sub(/[[:space:]]*=[[:space:]]*$/, "", name)
+            if (name ~ /^[A-Za-z0-9_]+$/) print "decl", name, "seal", $2
+        }
+    ' "$WORK/blobs.lua" >> "$WORK/scan.txt"
+
+    : > "$WORK/bats.txt"
+    got=0
+    for bat in \
+        "general (ALT).bat" \
+        "general (ALT4).bat" \
+        "general (ALT5).bat" \
+        "general (ALT11).bat" \
+        "general (ALT13).bat" \
+        "general (ALT14).bat" \
+        "general (FAKE TLS AUTO).bat" \
+        "general (FAKE TLS AUTO ALT).bat" \
+        "general (FAKE TLS AUTO ALT3).bat" \
+        "general (FAKE TLS AUTO ALT4).bat"
+    do
+        enc=$(printf '%s' "$bat" | sed 's/ /%20/g; s/(/%28/g; s/)/%29/g')
+        if curl -fsSL --max-time 60 -o "$WORK/bat.part" "${FLOWSEAL_RAW}/${enc}"; then
+            cat "$WORK/bat.part" >> "$WORK/bats.txt"
+            printf '\n--new\n' >> "$WORK/bats.txt"
+            got=1
+        else
+            echo "Flowseal strategy not downloaded: ${bat}" >&2
+        fi
+    done
+    [ "$got" -eq 1 ] || return 0
+
+    awk '
+    function reset() {
+        name = ""
+        l7 = ""
+        tcp = ""
+        udp = ""
+        payload = ""
+        ipset = 0
+        n = 0
+        skip = 0
+    }
+    function emit(ch,    i, mark) {
+        if (ch == "" || n == 0) return
+        for (i = 1; i <= n; i++) {
+            mark = (i == 1 ? "" : "@")
+            print "cand", ch mark, line[i]
+        }
+    }
+    function blob_line(tok,    name, rest) {
+        sub(/^--blob=/, "", tok)
+        name = tok
+        sub(/:.*/, "", name)
+        rest = tok
+        sub(/^[^:]*:/, "", rest)
+        gsub(/"/, "", name)
+        gsub(/"/, "", rest)
+        if (name !~ /^[A-Za-z0-9_]+$/) return
+        if (rest ~ /^0x[0-9A-Fa-f]+$/ && length(rest) <= 8192)
+            print "decl", name, "hex", rest
+    }
+    function flush() {
+        if (skip || ipset || name ~ /GameFilter/ || name ~ /[Yy]outube/ || n == 0) {
+            reset()
+            return
+        }
+        if (name ~ /Voice/ || l7 ~ /discord/ || l7 ~ /stun/) emit("discord")
+        else if (name ~ /[Qq]uic/ || (udp != "" && tcp == "")) emit("quic")
+        else if (payload ~ /http_req/ && payload !~ /tls/) emit("http")
+        else {
+            emit("tls")
+            if (payload ~ /http_req/) emit("http")
+        }
+        reset()
+    }
+    BEGIN { reset() }
+    {
+        sub(/\r$/, "")
+        if (sub(/[[:space:]]*\^[[:space:]]*$/, " ")) {
+            buf = buf $0
+            next
+        }
+        line0 = buf $0
+        buf = ""
+        nf = split(line0, parts, /[[:space:]]+/)
+        for (i = 1; i <= nf; i++) {
+            tok = parts[i]
+            if (tok == "--new") {
+                flush()
+                continue
+            }
+            if (tok ~ /^--ipset=/) ipset = 1
+            if (tok ~ /%/) continue
+            if (tok ~ /^--blob=/) blob_line(tok)
+            else if (tok ~ /^--name=/) {
+                name = tok
+                sub(/^--name=/, "", name)
+                gsub(/"/, "", name)
+            }
+            else if (tok ~ /^--filter-l7=/) l7 = tok
+            else if (tok ~ /^--filter-tcp=/) tcp = tok
+            else if (tok ~ /^--filter-udp=/) udp = tok
+            else if (tok ~ /^--payload=/) payload = tok
+            else if (tok ~ /^--ipset=/) ipset = 1
+            else if (tok ~ /^--lua-desync=/) {
+                verb = tok
+                sub(/^--lua-desync=/, "", verb)
+                sub(/:.*/, "", verb)
+                if (verb !~ /^('"$VERBS"')$/) skip = 1
+                n++
+                line[n] = tok
+            }
+        }
+    }
+    END { flush() }
+    ' "$WORK/bats.txt" >> "$WORK/scan.txt"
+}
+
+append_flowseal
+
 : > "$WORK/have"
 for builtin in \
     fake_default_http fake_default_tls fake_default_quic \
@@ -203,6 +340,9 @@ download_bin() {
                 curl -fsSL --max-time 30 -o "$tmp" "${FLOW_URL}/${base}" 2>/dev/null || ok=0
             fi
             ;;
+        seal)
+            curl -fsSL --max-time 30 -o "$tmp" "${FLOWSEAL_RAW}/bin/${base}" 2>/dev/null || ok=0
+            ;;
         *)
             ok=0
             ;;
@@ -229,10 +369,10 @@ $1 != "cand" { next }
     sub(/^--lua-desync=/, "", verb)
     sub(/:.*/, "", verb)
     if (verb == "circular") next
-    if (verb !~ /^(fake|multisplit|multidisorder|fakedsplit|hostfakesplit|syndata|wssize|pass|send)$/) next
+    if (verb !~ /^('"$VERBS"')$/) next
     n = split($3, p, ":")
     for (i = 1; i <= n; i++) {
-        if (p[i] ~ /^(blob|seqovl_pattern)=/) {
+        if (p[i] ~ /^(blob|seqovl_pattern|pattern)=/) {
             v = p[i]
             sub(/^[^=]*=/, "", v)
             if (v !~ /^0x[0-9A-Fa-f]+$/) print v
@@ -248,7 +388,7 @@ while read -r tag name kind rest; do
             printf '%s %s\n' "$name" "$rest" >> "$WORK/inline"
             note_have "$name"
             ;;
-        fake|flow|bin)
+        fake|flow|bin|seal)
             grep -Fxq "$name" "$WORK/wanted" || continue
             printf '%s %s\n' "$name" "$rest" >> "$WORK/files"
             if download_bin "$rest" "$kind"; then
@@ -270,7 +410,7 @@ token_blobs_ok() {
     token="$1"
     printf '%s' "$token" | tr ':' '\n' | while read -r piece; do
         case "$piece" in
-            blob=*|seqovl_pattern=*)
+            blob=*|seqovl_pattern=*|pattern=*)
                 value=${piece#*=}
                 if ! value_ok "$value"; then
                     echo no
@@ -284,7 +424,7 @@ token_blobs_ok() {
 
 verb_ok() {
     case "$1" in
-        fake|multisplit|multidisorder|fakedsplit|hostfakesplit|syndata|wssize|pass|send)
+        fake|multisplit|multidisorder|fakedsplit|hostfakesplit|syndata|wssize|pass|send|udplen|pktmod|fakeddisorder)
             return 0
             ;;
     esac
@@ -293,82 +433,111 @@ verb_ok() {
 
 kept=0
 dropped=0
+group_dead=0
 for channel in http tls quic discord; do
     : > "$WORK/out.$channel"
 done
 
 while read -r tag channel token; do
     [ "$tag" = "cand" ] || continue
-    verb=$(printf '%s' "$token" | sed 's/^--lua-desync=//; s/:.*//')
-    if [ "$verb" = "circular" ] || ! verb_ok "$verb"; then
-        dropped=$((dropped + 1))
-        continue
-    fi
-    if ! token_blobs_ok "$token"; then
-        dropped=$((dropped + 1))
-        continue
-    fi
-    clean=$(printf '%s' "$token" | sed 's/:strategy=[0-9][0-9]*//g')
+    cont=0
     case "$channel" in
-        http|tls|quic|discord) ;;
-        *)
-            dropped=$((dropped + 1))
-            continue
+        *@)
+            cont=1
+            channel=${channel%@}
             ;;
     esac
-    printf '%s\n' "$clean" >> "$WORK/out.$channel"
+    verb=$(printf '%s' "$token" | sed 's/^--lua-desync=//; s/:.*//')
+    bad=0
+    if [ "$verb" = "circular" ] || ! verb_ok "$verb" || ! token_blobs_ok "$token"; then
+        bad=1
+    fi
+    case "$channel" in
+        http|tls|quic|discord) ;;
+        *) bad=1 ;;
+    esac
+    if [ "$bad" -eq 1 ] || { [ "$cont" -eq 1 ] && [ "$group_dead" -eq 1 ]; }; then
+        group_dead=1
+        dropped=$((dropped + 1))
+        continue
+    fi
+    group_dead=0
+    clean=$(printf '%s' "$token" | sed 's/:strategy=[0-9][0-9]*//g')
+    if [ "$cont" -eq 1 ]; then
+        printf '@%s\n' "$clean" >> "$WORK/out.$channel"
+    else
+        printf '%s\n' "$clean" >> "$WORK/out.$channel"
+    fi
     kept=$((kept + 1))
 done < "$WORK/scan.txt"
 
+# Flowseal YouTube WS default (ws-disorder). wssize must see the SYN,
+# so the profile builder emits it before the ClientHello payload filter.
+printf '%s\n' '--lua-desync=wssize:wsize=1:scale=1' > "$WORK/out.video"
+printf '%s\n' '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero' >> "$WORK/out.video"
+
 {
     echo "[blobs]"
+    : > "$WORK/blobseen"
     if [ -f "$WORK/files" ]; then
         while read -r name base; do
             blob_ok "$name" || continue
+            grep -Fxq "$name" "$WORK/blobseen" && continue
             case "$name" in
                 fake_default_http|fake_default_tls|fake_default_quic|\
                 tls_google|quic_google|tls_vk|quic_vk|stun|stun2|tls_sferum|tls_sochi)
+                    printf '%s\n' "$name" >> "$WORK/blobseen"
                     continue
                     ;;
             esac
             used=0
             for channel in http tls quic discord; do
-                if grep -q -e "blob=${name}" -e "seqovl_pattern=${name}" "$WORK/out.$channel"; then
+                if grep -q -e "blob=${name}" -e "seqovl_pattern=${name}" -e "pattern=${name}" "$WORK/out.$channel"; then
                     used=1
                     break
                 fi
             done
             if [ "$used" -eq 1 ]; then
+                printf '%s\n' "$name" >> "$WORK/blobseen"
                 printf '%s=%s\n' "$name" "$base"
             fi
         done < "$WORK/files"
     fi
     if [ -f "$WORK/inline" ]; then
         while read -r name hex; do
+            grep -Fxq "$name" "$WORK/blobseen" && continue
             case "$name" in
                 fake_default_http|fake_default_tls|fake_default_quic)
+                    printf '%s\n' "$name" >> "$WORK/blobseen"
                     continue
                     ;;
             esac
             used=0
             for channel in http tls quic discord; do
-                if grep -q "blob=${name}" "$WORK/out.$channel" \
-                    || grep -q "seqovl_pattern=${name}" "$WORK/out.$channel"; then
+                if grep -q -e "blob=${name}" -e "seqovl_pattern=${name}" -e "pattern=${name}" "$WORK/out.$channel"; then
                     used=1
                     break
                 fi
             done
             if [ "$used" -eq 1 ]; then
+                printf '%s\n' "$name" >> "$WORK/blobseen"
                 printf '%s=%s\n' "$name" "$hex"
             fi
         done < "$WORK/inline"
     fi
-    for channel in http tls quic discord; do
+    for channel in http tls quic discord video; do
         echo "[$channel]"
         n=0
         while read -r line; do
             [ -n "$line" ] || continue
-            n=$((n + 1))
+            if [ "$channel" = "video" ]; then
+                printf '%s\n' "${line#@}"
+                continue
+            fi
+            case "$line" in
+                @*) line=${line#@} ;;
+                *) n=$((n + 1)) ;;
+            esac
             printf '%s:strategy=%s\n' "$line" "$n"
         done < "$WORK/out.$channel"
     done
@@ -399,8 +568,8 @@ when=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 stage="$STATE_DIR/orch-strategies.txt.new"
 revstage="$STATE_DIR/orch-strategies.rev.new"
 mv "$WORK/strategies.txt" "$stage"
-printf 'commit %s\ndate %s\nkept %s\ndropped %s\nblobs %s\nmissing %s\nsource %s\n' \
-    "$commit" "$when" "$kept" "$dropped" "$downloaded" "$missing_names" "$source" > "$revstage"
+printf 'commit %s\ndate %s\nkept %s\ndropped %s\nblobs %s\nmissing %s\nsource %s\nflowseal %s\n' \
+    "$commit" "$when" "$kept" "$dropped" "$downloaded" "$missing_names" "$source" "$FLOWSEAL_REF" > "$revstage"
 mv "$stage" "$STATE_DIR/orch-strategies.txt"
 mv "$revstage" "$STATE_DIR/orch-strategies.rev"
 
