@@ -91,6 +91,7 @@ rm -f /usr/local/www/zapret2/zapret2_learned.php
 rm -f /usr/local/www/zapret2/zapret2_log.php
 rm -f /usr/local/www/zapret2/zapret2_lists.php
 rm -f /usr/local/www/zapret2/zapret2_steer.php
+rm -f /usr/local/www/zapret2/zapret2_diag.php
 rm -f /usr/local/www/shortcuts/pkg_zapret2.inc
 rmdir /usr/local/www/zapret2 2>/dev/null && true
 

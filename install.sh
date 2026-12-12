@@ -149,6 +149,8 @@ install -m 0644 "$PLUGIN_DIR/files/usr/local/www/zapret2/zapret2_lists.php" \
     /usr/local/www/zapret2/zapret2_lists.php
 install -m 0644 "$PLUGIN_DIR/files/usr/local/www/zapret2/zapret2_steer.php" \
     /usr/local/www/zapret2/zapret2_steer.php
+install -m 0644 "$PLUGIN_DIR/files/usr/local/www/zapret2/zapret2_diag.php" \
+    /usr/local/www/zapret2/zapret2_diag.php
 install -d /usr/local/www/shortcuts
 install -m 0644 "$PLUGIN_DIR/files/usr/local/www/shortcuts/pkg_zapret2.inc" \
     /usr/local/www/shortcuts/pkg_zapret2.inc

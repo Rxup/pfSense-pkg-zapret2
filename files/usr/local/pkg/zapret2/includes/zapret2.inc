@@ -1536,6 +1536,7 @@ function zapret2_display_tabs(string $active): void
         [gettext('Lists'), $active === 'lists', '/zapret2/zapret2_lists.php'],
         [gettext('Steer'), $active === 'steer', '/zapret2/zapret2_steer.php'],
         [gettext('Learned'), $active === 'learned', '/zapret2/zapret2_learned.php'],
+        [gettext('Diagnose'), $active === 'diag', '/zapret2/zapret2_diag.php'],
         [gettext('Log'), $active === 'log', '/zapret2/zapret2_log.php'],
     ];
     display_top_tabs($tabs);
@@ -4413,6 +4414,504 @@ function zapret2_steer_deinstall(bool $forgetAccount): void
         write_config('Zapret2: remove steer');
     }
     zapret2_warp_sync();
+}
+
+// ---------------------------------------------------------------------------
+// Domain diagnosis (Services → Zapret2 → Diagnose)
+// ---------------------------------------------------------------------------
+
+function zapret2_ipv4_in_cidr(string $ip, string $cidr): bool
+{
+    if (!str_contains($cidr, '/')) {
+        return $ip === $cidr;
+    }
+    [$net, $bits] = explode('/', $cidr, 2);
+    $ipLong = ip2long($ip);
+    $netLong = ip2long($net);
+    $bits = (int) $bits;
+    if ($ipLong === false || $netLong === false || $bits < 0 || $bits > 32) {
+        return false;
+    }
+    if ($bits === 0) {
+        return true;
+    }
+    $mask = -1 << (32 - $bits);
+    return ($ipLong & $mask) === ($netLong & $mask);
+}
+
+function zapret2_ipv4_is_local(string $ip): bool
+{
+    foreach (zapret2_local_cidrs() as $cidr) {
+        if (!str_contains($cidr, ':') && zapret2_ipv4_in_cidr($ip, $cidr)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function zapret2_ipv4_is_cloudflare(string $ip): bool
+{
+    $ranges = [
+        '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22',
+        '141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20',
+        '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
+        '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+    ];
+    foreach ($ranges as $cidr) {
+        if (zapret2_ipv4_in_cidr($ip, $cidr)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function zapret2_hostfile_cover(string $path, string $host): string
+{
+    if ($path === '' || !is_file($path)) {
+        return '';
+    }
+    $domains = zapret2_list_parse((string) file_get_contents($path))['domains'];
+    $found = zapret2_list_find($domains, $host);
+    if ($found['exact'] !== '') {
+        return $found['exact'];
+    }
+    return $found['parent'];
+}
+
+/**
+ * @return array<int, array{askey:string, strategy:int}>
+ */
+function zapret2_learned_host_rows(string $host): array
+{
+    if (!is_file(ZAPRET2_LEARNED_FILE)) {
+        return [];
+    }
+    $rows = [];
+    foreach (file(ZAPRET2_LEARNED_FILE, FILE_IGNORE_NEW_LINES) ?: [] as $line) {
+        $line = trim($line);
+        if ($line === '' || $line[0] === '#') {
+            continue;
+        }
+        if (!preg_match('/^([A-Za-z0-9_-]+)[ \t]+(\S+)[ \t]+(\d+)$/', $line, $match)) {
+            continue;
+        }
+        if (strcasecmp($match[2], $host) !== 0) {
+            continue;
+        }
+        $n = (int) $match[3];
+        if ($n < 1 || $n > 64) {
+            continue;
+        }
+        $rows[] = ['askey' => $match[1], 'strategy' => $n];
+    }
+    return $rows;
+}
+
+function zapret2_orch_strategy_brief(string $channel, int $n): string
+{
+    $verbs = [];
+    foreach (zapret2_orch_channel($channel) as $line) {
+        if (!preg_match('/(?:^|:)strategy=' . $n . '(?::|$)/', $line)) {
+            continue;
+        }
+        if (preg_match('/^--lua-desync=([a-z_]+)/', $line, $match)) {
+            $verbs[$match[1]] = true;
+        }
+    }
+    return implode(' + ', array_keys($verbs));
+}
+
+/**
+ * @return array{a:array<int, string>, aaaa:array<int, string>}
+ */
+function zapret2_domain_lookup(string $host): array
+{
+    $a = [];
+    $aaaa = [];
+    if (filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+        return ['a' => [$host], 'aaaa' => []];
+    }
+    foreach (['A' => 'address', 'AAAA' => 'IPv6 address'] as $type => $label) {
+        $out = [];
+        $hostBin = is_executable('/usr/bin/host') ? '/usr/bin/host' : 'host';
+        exec($hostBin . ' -t ' . $type . ' ' . escapeshellarg($host) . ' 2>/dev/null', $out);
+        foreach ($out as $line) {
+            if (!preg_match('/has ' . $label . ' ([0-9a-fA-F.:]+)/', $line, $match)) {
+                continue;
+            }
+            if ($type === 'A') {
+                $a[] = $match[1];
+            } else {
+                $aaaa[] = $match[1];
+            }
+        }
+    }
+    return ['a' => $a, 'aaaa' => $aaaa];
+}
+
+/**
+ * @return array{ok:bool, code:int, http:int, bytes:int, ip:string, seconds:string, detail:string}
+ */
+function zapret2_domain_probe(string $host, bool $ipv6): array
+{
+    $curl = is_executable('/usr/local/bin/curl') ? '/usr/local/bin/curl' : 'curl';
+    $flag = $ipv6 ? '-6' : '-4';
+    $cmd = escapeshellarg($curl)
+        . ' ' . $flag . ' -sS -o /dev/null --http1.1 --max-time 8 --connect-timeout 5'
+        . ' -w ' . escapeshellarg('http=%{http_code} bytes=%{size_download} ip=%{remote_ip} time=%{time_total}')
+        . ' ' . escapeshellarg('https://' . $host . '/');
+    $out = [];
+    $code = 0;
+    exec($cmd . ' 2>&1', $out, $code);
+    $text = trim(implode(' ', $out));
+    $http = 0;
+    $bytes = 0;
+    $ip = '';
+    $seconds = '';
+    if (preg_match('/http=(\d+)/', $text, $match)) {
+        $http = (int) $match[1];
+    }
+    if (preg_match('/bytes=(\d+)/', $text, $match)) {
+        $bytes = (int) $match[1];
+    }
+    if (preg_match('/ip=([0-9a-fA-F.:]*)/', $text, $match)) {
+        $ip = $match[1];
+    }
+    if (preg_match('/time=([0-9.]+)/', $text, $match)) {
+        $seconds = $match[1];
+    }
+    $detail = preg_replace('/http=\d+ bytes=\d+ ip=\S* time=[0-9.]+/', '', $text) ?? '';
+    $detail = trim(preg_replace('/[^\x20-\x7E]/', '', $detail) ?? '');
+    if (strlen($detail) > 180) {
+        $detail = substr($detail, 0, 180);
+    }
+    return [
+        'ok'      => $code === 0 && $http !== 0,
+        'code'    => $code,
+        'http'    => $http,
+        'bytes'   => $bytes,
+        'ip'      => $ip,
+        'seconds' => $seconds,
+        'detail'  => $detail,
+    ];
+}
+
+/**
+ * Explain how the running profile treats one name, and whether the firewall
+ * itself can finish an HTTPS request to it.
+ *
+ * @return array{host:string, level:string, summary:string, lines:array<int, string>}
+ */
+function zapret2_domain_diagnose(string $raw): array
+{
+    $host = zapret2_list_token($raw);
+    if ($host === '') {
+        return [
+            'host'    => '',
+            'level'   => 'danger',
+            'summary' => gettext('That is not a domain or an IPv4 address.'),
+            'lines'   => [],
+        ];
+    }
+
+    $cfg = zapret2_get_config();
+    $profile = (string) ($cfg['profile'] ?? 'default');
+    $labels = zapret2_profile_labels();
+    $profileName = $labels[$profile] ?? $profile;
+    $running = zapret2_is_running();
+    $spec = zapret2_flowseal_specs()[$profile] ?? null;
+    $mode = $spec['mode'] ?? 'legacy';
+
+    $cover = [];
+    foreach (zapret2_list_catalog() as $id => $meta) {
+        $cover[$id] = zapret2_hostfile_cover(zapret2_list_path($id), $host);
+    }
+    $lookup = zapret2_domain_lookup($host);
+    $localAddresses = array_values(array_filter($lookup['a'], 'zapret2_ipv4_is_local'));
+    $cloudflare = array_values(array_filter($lookup['a'], 'zapret2_ipv4_is_cloudflare'));
+
+    $lines = [];
+    $lines[] = sprintf(gettext('Profile: %s.'), $profileName);
+    $lines[] = $running
+        ? gettext('Zapret2 is running.')
+        : gettext('Zapret2 is not running.');
+    $listed = [];
+    foreach (zapret2_list_catalog() as $id => $meta) {
+        if ($cover[$id] !== '') {
+            $listed[] = gettext($meta['title']) . ' (' . $cover[$id] . ')';
+        }
+    }
+    $lines[] = $listed === []
+        ? gettext('Not on Exclusions, My names, Google, Video CDN, or Discord.')
+        : sprintf(gettext('Lists: %s.'), implode(', ', $listed));
+    if ($mode === 'orchestrator' && $cover['video'] === '' && ($cover['user'] !== '' || $cover['google'] !== '' || $cover['discord'] !== '')) {
+        $lines[] = gettext('The Orchestrator ignores My names, Google, and Discord. Those lists are for Flowseal profiles.');
+    }
+    if ($lookup['a'] === [] && $lookup['aaaa'] === []) {
+        $lines[] = gettext('The name does not resolve.');
+    } else {
+        $addr = implode(', ', $lookup['a']);
+        if ($cloudflare !== []) {
+            $addr .= ' (' . gettext('Cloudflare') . ')';
+        }
+        if ($lookup['aaaa'] !== []) {
+            $addr .= ($addr !== '' ? ', ' : '') . sprintf(gettext('IPv6 %s'), implode(', ', $lookup['aaaa']));
+        }
+        $lines[] = sprintf(gettext('Addresses: %s.'), $addr);
+    }
+
+    $summary = '';
+    $level = 'success';
+    $lockedSend = false;
+    $videoVerbs = [];
+    foreach (zapret2_orch_channel('video') as $strategyLine) {
+        if (preg_match('/^--lua-desync=([a-z_]+)/', $strategyLine, $match)) {
+            $videoVerbs[$match[1]] = true;
+        }
+    }
+    if ($videoVerbs === []) {
+        $videoVerbs = ['fake' => true, 'multidisorder' => true];
+    }
+    $videoText = implode(' + ', array_keys($videoVerbs));
+    $youtubeCdn = $cover['video'] === 'googlevideo.com';
+
+    if ($lookup['a'] === [] && $lookup['aaaa'] === []) {
+        $summary = gettext('This name does not resolve, so clients never open a connection for Zapret2 to rewrite.');
+        $level = 'danger';
+    } elseif ($lookup['a'] !== [] && count($localAddresses) === count($lookup['a'])) {
+        $summary = gettext('Every address is local, loopback, or link-local. Those destinations are never diverted, so Zapret2 does not rewrite this name.');
+        $level = 'danger';
+    } elseif ($mode === 'orchestrator' && $cover['exclude'] !== '') {
+        $summary = sprintf(
+            gettext('Zapret2 does not modify this name. Exclusions cover it (%s), and that profile matches before Video CDN and the rotating strategies.'),
+            $cover['exclude']
+        );
+        $level = 'danger';
+    } elseif ($mode === 'orchestrator' && $cover['video'] !== '' && !$youtubeCdn) {
+        $summary = sprintf(
+            gettext('This name is on the Video CDN list (%1$s). The Orchestrator does not rotate strategies for it. TCP is pinned to %2$s, and QUIC is pinned to one Google fake. A saved HTTPS strategy is ignored. Remove the name from Video CDN if the site itself does not open. That list is for a page that already opens while the video stalls.'),
+            $cover['video'],
+            $videoText
+        );
+        if (isset($videoVerbs['wssize'])) {
+            $summary .= ' ' . gettext('The SYN goes out with window size 1, then the ClientHello is split and sent out of order. The server often answers the SYN and then stays silent.');
+        }
+        if ($cloudflare !== []) {
+            $summary .= ' ' . gettext('The addresses are Cloudflare. That YouTube strategy is a poor fit for them.');
+        }
+        foreach (zapret2_learned_host_rows($host) as $row) {
+            $brief = zapret2_orch_strategy_brief($row['askey'], $row['strategy']);
+            if ($brief === '') {
+                $brief = zapret2_learned_strategy_name($row['askey'], $row['strategy']);
+            }
+            $lines[] = sprintf(
+                gettext('Saved %1$s strategy %2$d (%3$s) is not applied.'),
+                zapret2_learned_channel($row['askey']),
+                $row['strategy'],
+                $brief
+            );
+        }
+        $level = 'danger';
+    } elseif ($mode === 'orchestrator' && $cover['video'] !== '') {
+        $summary = sprintf(
+            gettext('This is a YouTube CDN name (%s), so the fixed Video CDN strategy is the one the Orchestrator means to use: %s. It does not rotate.'),
+            $cover['video'],
+            $videoText
+        );
+        $level = 'info';
+    } elseif ($mode === 'orchestrator') {
+        $saved = [];
+        foreach (zapret2_learned_host_rows($host) as $row) {
+            $brief = zapret2_orch_strategy_brief($row['askey'], $row['strategy']);
+            if ($brief === '') {
+                $brief = zapret2_learned_strategy_name($row['askey'], $row['strategy']);
+            }
+            $saved[] = zapret2_learned_channel($row['askey']) . ' ' . $row['strategy'] . ' (' . $brief . ')';
+            if ($row['askey'] === 'tls' && $brief === 'send') {
+                $lockedSend = true;
+            }
+        }
+        if ($saved === []) {
+            $summary = gettext('The Orchestrator rotates strategies for this name. Nothing is saved yet, so the next connection starts at the first strategy.');
+        } else {
+            $summary = sprintf(
+                gettext('The Orchestrator rotates this name and has a saved strategy: %s. It keeps using that strategy until several connections fail.'),
+                implode('; ', $saved)
+            );
+        }
+        $level = 'success';
+    } elseif ($mode === 'combo' || $mode === 'wiki') {
+        if ($cover['discord'] !== '' && $mode === 'combo') {
+            $summary = sprintf(
+                gettext('The Discord strategy of this profile applies, because the Discord list covers the name (%s).'),
+                $cover['discord']
+            );
+        } elseif ($cover['google'] !== '' || $cover['user'] !== '') {
+            $which = $cover['user'] !== '' ? $cover['user'] : $cover['google'];
+            $summary = sprintf(
+                gettext('The YouTube strategy of this profile applies, because My names or Google covers the name (%s).'),
+                $which
+            );
+        } elseif ($cover['exclude'] !== '') {
+            $summary = sprintf(
+                gettext('Zapret2 does not modify this name. Exclusions cover it (%s).'),
+                $cover['exclude']
+            );
+            $level = 'danger';
+        } else {
+            $summary = gettext('The ordinary TLS strategy of this profile applies. The name is not on Discord, Google, or My names.');
+        }
+        if ($cover['video'] !== '') {
+            $summary .= ' ' . sprintf(
+                gettext('Video CDN lists %s, but only the Orchestrator uses that list.'),
+                $cover['video']
+            );
+            if ($level === 'success') {
+                $level = 'warning';
+            }
+        }
+    } elseif ($mode === 'voice' || $mode === 'circular') {
+        if ($cover['discord'] !== '') {
+            $summary = sprintf(
+                gettext('This profile only rewrites Discord, and the Discord list covers the name (%s).'),
+                $cover['discord']
+            );
+        } else {
+            $summary = gettext('This profile only rewrites Discord names. This host is not on that list, so Zapret2 leaves it alone.');
+            $level = 'danger';
+        }
+    } else {
+        $discordOn = ($cfg['discord_enabled'] ?? '') === 'on';
+        $youtubeOn = ($cfg['youtube_enabled'] ?? '') === 'on';
+        $user = $cover['user'];
+        $yt = $youtubeOn ? zapret2_hostfile_cover(ZAPRET2_YOUTUBE_HOSTLIST, $host) : '';
+        $dc = $discordOn ? zapret2_hostfile_cover(ZAPRET2_DISCORD_HOSTLIST, $host) : '';
+        if ($discordOn || $youtubeOn) {
+            if ($user !== '' || $yt !== '' || $dc !== '') {
+                $hit = $user !== '' ? $user : ($yt !== '' ? $yt : $dc);
+                $summary = sprintf(
+                    gettext('This legacy profile rewrites the name, because a host list covers it (%s). One strategy is used: %s.'),
+                    $hit,
+                    $profileName
+                );
+            } else {
+                $summary = gettext('This legacy profile only rewrites YouTube, Discord, and My names. This host is not on those lists, so Zapret2 leaves it alone.');
+                $level = 'danger';
+            }
+        } else {
+            $summary = sprintf(
+                gettext('This legacy profile uses one strategy for every TCP 80/443 connection: %s. Host lists do not filter it.'),
+                $profileName
+            );
+            $alias = trim((string) ($cfg['alias_name'] ?? ''));
+            if ($alias !== '') {
+                $rules = [];
+                exec('ipfw list 2>/dev/null', $rules);
+                $limited = false;
+                foreach ($rules as $rule) {
+                    if (preg_match('/\b100\b/', $rule) && str_contains($rule, 'table(1)')) {
+                        $limited = true;
+                    }
+                }
+                $inTable = false;
+                foreach ($lookup['a'] as $ip) {
+                    if (zapret2_alias_has_ip($ip)) {
+                        $inTable = true;
+                    }
+                }
+                if ($limited && $lookup['a'] !== [] && !$inTable) {
+                    $summary = sprintf(
+                        gettext('The divert is limited to alias %s. None of the addresses are in that alias, so Zapret2 does not see this name.'),
+                        $alias
+                    );
+                    $level = 'danger';
+                } elseif ($limited) {
+                    $lines[] = sprintf(gettext('The divert is limited to alias %s.'), $alias);
+                }
+            }
+        }
+    }
+
+    if (!$running) {
+        $summary .= ' ' . gettext('Zapret2 is not running, so nothing is rewritten until it is started.');
+        if ($level === 'success' || $level === 'info') {
+            $level = 'warning';
+        }
+    }
+
+    $skipProbe = ($lookup['a'] === [] && $lookup['aaaa'] === [])
+        || ($lookup['a'] !== [] && count($localAddresses) === count($lookup['a']));
+    if (!$skipProbe) {
+        $probe = zapret2_domain_probe($host, $lookup['a'] === []);
+        $answered = $probe['http'] !== 0 && ($probe['ok'] || $probe['bytes'] >= 2048);
+        $tlsReached = in_array($probe['code'], [51, 60], true);
+        if ($tlsReached && !$answered) {
+            $lines[] = gettext('Firewall check: TLS reached the server. The certificate is for a different name, which is normal for a CDN name used only as a suffix.');
+        } elseif ($answered) {
+            $lines[] = sprintf(
+                gettext('Firewall check: HTTP %1$d from %2$s, %3$d bytes.'),
+                $probe['http'],
+                $probe['ip'] !== '' ? $probe['ip'] : gettext('the server'),
+                $probe['bytes']
+            );
+            if ($level === 'danger') {
+                $level = 'warning';
+            }
+        } elseif ($probe['http'] !== 0) {
+            $lines[] = sprintf(
+                gettext('Firewall check: HTTP %1$d, then the transfer stopped after %2$d bytes.'),
+                $probe['http'],
+                $probe['bytes']
+            );
+            $summary .= ' ' . gettext('The server answered, and then the transfer stalled.');
+            if ($level === 'success' || $level === 'info') {
+                $level = 'warning';
+            }
+        } else {
+            $lines[] = gettext('Firewall check: no HTTP response before the timeout.');
+            $summary .= ' ' . gettext('A request from the firewall to this name got no HTTP response.');
+            if ($lockedSend) {
+                $summary .= ' ' . gettext('The saved HTTPS strategy only sends the original packet again, so DPI still sees the real ClientHello.');
+            }
+            if ($level === 'success' || $level === 'info') {
+                $level = 'warning';
+            }
+        }
+    }
+
+    $logLines = [];
+    $hostPattern = '/(^|[^A-Za-z0-9.-])' . preg_quote($host, '/') . '([^A-Za-z0-9.-]|$)/i';
+    foreach (zapret2_read_log(80, $host) as $logLine) {
+        if (preg_match($hostPattern, $logLine)) {
+            $logLines[] = $logLine;
+        }
+    }
+    foreach (array_slice($logLines, -5) as $logLine) {
+        $lines[] = $logLine;
+    }
+
+    return [
+        'host'    => $host,
+        'level'   => $level,
+        'summary' => trim($summary),
+        'lines'   => $lines,
+    ];
+}
+
+function zapret2_alias_has_ip(string $ip): bool
+{
+    $out = [];
+    exec('ipfw table 1 list 2>/dev/null', $out);
+    foreach ($out as $line) {
+        if (!preg_match('/^([0-9.]+)(?:\/(\d+))?/', trim($line), $match)) {
+            continue;
+        }
+        $bits = $match[2] ?? '32';
+        if (zapret2_ipv4_in_cidr($ip, $match[1] . '/' . $bits)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------

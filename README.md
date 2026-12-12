@@ -6,14 +6,14 @@ A pfSense GUI package for [zapret2](https://github.com/bol-van/zapret2) v1.0.8, 
 
 The package adds two menu entries:
 
-- **Services → Zapret2** — DPI bypass: profiles, host lists, selective routing, learned strategies, log
+- **Services → Zapret2** — DPI bypass: profiles, host lists, selective routing, learned strategies, domain diagnosis, log
 - **Services → Telegram Proxy** — a local MTProxy or SOCKS5 for Telegram clients on the LAN
 
 ---
 
 ## Zapret2
 
-Tabs on **Services → Zapret2**: Settings, Lists, Steer, Learned, Log.
+Tabs on **Services → Zapret2**: Settings, Lists, Steer, Learned, Diagnose, Log.
 
 ### Settings
 
@@ -77,6 +77,10 @@ The rewrite strategies still run only on the HTTP request, TLS ClientHello, or Q
 A retransmitted request counts as a failure. With strict detection off, a connection that has not failed yet counts immediately. An encrypted block page can still look like a success, because the page body is not readable.
 
 Lines are in the log (`zapret2-learn`). After a restart the first one is `started, N saved strategies, … outbound detectors`. A site that is still being tried logs `pass`; a site that was stored logs `saved`.
+
+### Diagnose
+
+Enter a domain. The page names the strategy that profile will apply and the list that caused it, then requests `https://` that name from the firewall. The firewall's own traffic is diverted, so a timeout here is the same stall a LAN client sees. A name on **Video CDN** while the Orchestrator is selected does not rotate: TCP stays on the fixed YouTube strategy and a saved HTTPS strategy is ignored. Exclusions are passed through unchanged. The check takes about eight seconds.
 
 ### Log
 
@@ -182,6 +186,7 @@ pfSense-pkg-zapret2/
 │   ├── zapret2_lists.php                   — host lists
 │   ├── zapret2_steer.php                   — selective routing and WARP
 │   ├── zapret2_learned.php                 — strategies the Orchestrator saved
+│   ├── zapret2_diag.php                    — domain diagnosis
 │   ├── zapret2_log.php
 │   ├── zapret2_test_runner.php             — profile tester worker
 │   ├── zapret2_tgproxy.php                 — Telegram Proxy settings
