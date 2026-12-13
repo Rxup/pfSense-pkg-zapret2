@@ -10,10 +10,12 @@
 -- dvtws2 closes its own stdout after --daemon, so DLOG from a live
 -- connection never reaches that file. learned.txt only stores a settled strategy.
 --
--- pfSense only diverts outbound packets. The stock success detector needs either
--- ~8 KB of client data or a server reply; with --payload=tls_client_hello that
--- never happens. z2_success_detector / z2_failure_detector lock from client ACK
--- growth and outbound UDP counts instead, and skip the UDP out/in false failure.
+-- pfSense only diverts outbound packets. A TLS handshake alone moves the client
+-- ACK by a few KB before any page or video byte. Counting that as success and
+-- then leaving the flow hides a later stall, so a broken strategy stays known.
+-- Success is further ACK growth after the client has sent its request, or a
+-- large transfer. An outbound RST before that, or a retransmitted payload, is
+-- a failure. UDP still ignores the "many out, no in" false failure.
 
 local Z2_PATH = z2_learn_path or "/usr/local/etc/zapret2/state/learned.txt"
 local Z2_MAIN_LOG = "/var/log/zapret2.log"
@@ -67,6 +69,35 @@ local function z2_u32_diff(a, b)
 	return d
 end
 
+-- First client ACK, then the ACK on the packet that carries a request after the
+-- server has already sent something (the handshake). Body ACKs are measured
+-- from that second value, so the certificate flight is not a success.
+local function z2_note_tcp(desync, crec)
+	if crec.z2_ack_req then
+		return
+	end
+	local tcp = desync.dis and desync.dis.tcp
+	if not tcp or not tcp.th_ack then
+		return
+	end
+	local ack = tcp.th_ack
+	if not crec.z2_t0 and os and os.time then
+		crec.z2_t0 = os.time()
+	end
+	if not crec.z2_ack0 then
+		crec.z2_ack0 = ack
+		return
+	end
+	local payload = desync.dis.payload and #desync.dis.payload or 0
+	if payload < 1 then
+		return
+	end
+	if z2_u32_diff(ack, crec.z2_ack0) < 512 then
+		return
+	end
+	crec.z2_ack_req = ack
+end
+
 -- Used by circular when inbound divert is unavailable (pfSense outbound-only).
 function z2_failure_detector(desync, crec)
 	if desync and desync.dis and desync.dis.udp then
@@ -74,16 +105,30 @@ function z2_failure_detector(desync, crec)
 		-- divert that is every healthy UDP flow, so never count it.
 		return false
 	end
+	local retransmitted = false
 	if type(standard_failure_detector) == "function" then
-		return standard_failure_detector(desync, crec)
+		retransmitted = standard_failure_detector(desync, crec) and true or false
 	end
-	return false
+	if desync and desync.outgoing and desync.dis and desync.dis.tcp and crec then
+		z2_note_tcp(desync, crec)
+		-- The browser aborts a stalled flow with RST. Inbound RST is never seen.
+		-- A RST after a real reply, with no retransmission, is just the close.
+		local flags = desync.dis.tcp.th_flags
+		if flags and type(bitand) == "function" and type(TH_RST) == "number" and bitand(flags, TH_RST) ~= 0 then
+			local ack = desync.dis.tcp.th_ack
+			local got = (crec.z2_ack_req and ack) and z2_u32_diff(ack, crec.z2_ack_req) or 0
+			local age = (os and os.time and crec.z2_t0) and (os.time() - crec.z2_t0) or 0
+			-- A few KB then silence is the usual video cutoff. The client
+			-- resets after a few seconds. A quick close of a finished reply is not.
+			if got < 65536 and (age >= 3 or (crec.retrans or 0) >= 1 or got < 256) then
+				return true
+			end
+		end
+	end
+	return retransmitted
 end
 
 function z2_success_detector(desync, crec)
-	if type(standard_success_detector) == "function" and standard_success_detector(desync, crec) then
-		return true
-	end
 	if not desync or not desync.outgoing or not crec then
 		return false
 	end
@@ -96,20 +141,26 @@ function z2_success_detector(desync, crec)
 	end
 
 	if desync.dis and desync.dis.tcp then
-		-- Client ACK advancing past the first seen ACK means the server sent data
-		-- (TLS ServerHello, HTTP body, …) even though those packets never enter dvtws2.
+		z2_note_tcp(desync, crec)
 		local ack = desync.dis.tcp.th_ack
-		if not ack then
+		if not ack or not crec.z2_ack0 then
 			return false
 		end
-		if not crec.z2_ack0 then
-			crec.z2_ack0 = ack
+		local flags = desync.dis.tcp.th_flags
+		local fin = flags and type(bitand) == "function" and type(TH_FIN) == "number" and bitand(flags, TH_FIN) ~= 0
+		-- Request was sent after the handshake. ~16 KB then a stall is not a
+		-- success: the body has to keep going, or the client closes cleanly.
+		if crec.z2_ack_req then
+			local got = z2_u32_diff(ack, crec.z2_ack_req)
+			if got >= 65536 then
+				return true
+			end
+			if fin and got >= need_ack and (crec.retrans or 0) == 0 then
+				return true
+			end
 			return false
 		end
-		if z2_u32_diff(ack, crec.z2_ack0) >= need_ack then
-			return true
-		end
-		return false
+		return z2_u32_diff(ack, crec.z2_ack0) >= 65536
 	end
 
 	if desync.dis and desync.dis.udp then
@@ -263,7 +314,7 @@ local function z2_load()
 	for line in f:lines() do
 		local askey, host, num = line:match("^([%w_-]+)%s+([%w_.:%-]+)%s+(%d+)%s*$")
 		local n = tonumber(num)
-		if askey and z2_valid(askey, host) and n and n >= 1 and n <= 16 and z2_count < Z2_MAX then
+		if askey and z2_valid(askey, host) and n and n >= 1 and n <= 64 and z2_count < Z2_MAX then
 			if not z2_learned[askey] then
 				z2_learned[askey] = {}
 			end
@@ -314,7 +365,7 @@ end
 
 local function z2_remember(askey, host, n)
 	n = tonumber(n)
-	if not z2_valid(askey, host) or not n or n < 1 or n > 16 then
+	if not z2_valid(askey, host) or not n or n < 1 or n > 64 then
 		return
 	end
 	n = math.floor(n)

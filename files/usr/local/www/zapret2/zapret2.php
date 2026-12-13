@@ -709,9 +709,13 @@ $section->addInput(new Form_Checkbox(
     gettext('Count a success only after enough data has passed'),
     $orch['strict']
 ))->setHelp(gettext(
-    'A connection counts toward a lock after the client acknowledges about 2 KB of server data, ' .
-    'or after about 4 KB sent by the client. pfSense only diverts outbound packets, so success is ' .
-    'read from the client ACK (and from outbound UDP packet counts for QUIC/Discord). ' .
+    'A TCP connection counts toward a lock after the client sends its request and then ' .
+    'acknowledges about 64 KB, or closes cleanly after about 2 KB without a retransmission. ' .
+    'The TLS handshake is not enough, and neither is a body that dies around 16 KB. ' .
+    'A retransmitted request, or a client reset while the reply has not arrived, is a failure. ' .
+    'Three failures within a minute switch strategy. A saved strategy is forgotten after three ' .
+    'failures. pfSense only diverts outbound packets, so this is read from the client ACK ' .
+    '(and from outbound UDP packet counts for QUIC/Discord). ' .
     'With this off, a connection that has not failed yet counts immediately. ' .
     'HTTPS block pages are encrypted, so the router cannot read the page body.'
 ));

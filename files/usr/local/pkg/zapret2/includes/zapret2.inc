@@ -267,6 +267,20 @@ function zapret2_list_arg(string $flag, string $file): string
     return $flag . '=' . ZAPRET2_LIST_DIR . '/' . $file;
 }
 
+/**
+ * dvtws2 treats an empty hostlist file as every name. Return no argument then,
+ * so a cleared list cannot pin or exclude the whole divert.
+ *
+ * @return array<int, string>
+ */
+function zapret2_list_opt(string $flag, string $file): array
+{
+    if (zapret2_list_count($file) < 1) {
+        return [];
+    }
+    return [zapret2_list_arg($flag, $file)];
+}
+
 function zapret2_local_cidrs(): array
 {
     // Names in list-exclude.txt do not match a numeric Host like 192.168.0.1.
@@ -471,43 +485,62 @@ function zapret2_flowseal_specs(): array
 
 function zapret2_flowseal_combo_argv(array $discord, array $youtube, array $other, array $voice): array
 {
-    $discordList = zapret2_list_arg('--hostlist', 'list-discord.txt');
+    $discordList = zapret2_list_opt('--hostlist', 'list-discord.txt');
     $googleLists = zapret2_list_group(['list-google.txt', 'list-user.txt']);
-    $excludeList = zapret2_list_arg('--hostlist-exclude', 'list-exclude.txt');
-
-    return array_merge(
-        zapret2_flowseal_globals(),
+    $excludeList = zapret2_list_opt('--hostlist-exclude', 'list-exclude.txt');
+    $http = array_merge(
+        ['--filter-tcp=80', '--filter-l7=http'],
+        $excludeList,
         [
-            '--filter-tcp=80', '--filter-l7=http', $excludeList,
             '--out-range=-d10', '--payload=http_req',
             '--lua-desync=fake:blob=fake_default_http:ip_autottl=-2,3-20:ip6_autottl=-2,3-20:tcp_md5',
             '--lua-desync=fakedsplit:ip_autottl=-2,3-20:ip6_autottl=-2,3-20:tcp_md5',
-            '--new',
-            '--filter-tcp=443-65535', '--filter-l7=tls', $discordList,
-            '--out-range=-d10', '--payload=tls_client_hello',
-        ],
-        $discord,
+        ]
+    );
+    $discordTcp = $discordList === [] ? [] : array_merge(
+        ['--new', '--filter-tcp=443-65535', '--filter-l7=tls'],
+        $discordList,
+        ['--out-range=-d10', '--payload=tls_client_hello'],
+        $discord
+    );
+    $youtubeTcp = $googleLists === [] ? [] : array_merge(
+        ['--new', '--filter-tcp=443-65535', '--filter-l7=tls'],
+        $googleLists,
+        ['--out-range=-d10', '--payload=tls_client_hello'],
+        $youtube
+    );
+    $otherTcp = array_merge(
+        ['--new', '--filter-tcp=443-65535', '--filter-l7=tls'],
+        $excludeList,
+        ['--out-range=-d10', '--payload=tls_client_hello'],
+        $other
+    );
+    $youtubeQuic = $googleLists === [] ? [] : array_merge(
+        ['--new', '--filter-udp=443-65535', '--filter-l7=quic'],
+        $googleLists,
+        ['--payload=quic_initial', '--lua-desync=fake:blob=quic_google:repeats=11']
+    );
+    $discordQuic = $discordList === [] ? [] : array_merge(
+        ['--new', '--filter-udp=443-65535', '--filter-l7=quic'],
+        $discordList,
+        ['--payload=quic_initial', '--lua-desync=fake:blob=quic_google:repeats=11']
+    );
+
+    return array_merge(
+        zapret2_flowseal_globals(),
+        $http,
+        $discordTcp,
+        $youtubeTcp,
+        $otherTcp,
+        $youtubeQuic,
+        $discordQuic,
         [
             '--new',
-            '--filter-tcp=443-65535', '--filter-l7=tls', ...$googleLists,
-            '--out-range=-d10', '--payload=tls_client_hello',
+            '--filter-udp=443-65535', '--filter-l7=quic',
         ],
-        $youtube,
+        $excludeList,
         [
-            '--new',
-            '--filter-tcp=443-65535', '--filter-l7=tls', $excludeList,
-            '--out-range=-d10', '--payload=tls_client_hello',
-        ],
-        $other,
-        [
-            '--new',
-            '--filter-udp=443-65535', '--filter-l7=quic', ...$googleLists, '--payload=quic_initial',
-            '--lua-desync=fake:blob=quic_google:repeats=11',
-            '--new',
-            '--filter-udp=443-65535', '--filter-l7=quic', $discordList, '--payload=quic_initial',
-            '--lua-desync=fake:blob=quic_google:repeats=11',
-            '--new',
-            '--filter-udp=443-65535', '--filter-l7=quic', $excludeList, '--payload=quic_initial',
+            '--payload=quic_initial',
             '--lua-desync=fake:blob=fake_default_quic:repeats=6',
             '--new',
             '--filter-udp=19294-19344,50000-65535', '--filter-l7=discord,stun',
@@ -521,56 +554,107 @@ function zapret2_wiki_argv(): array
     // The six-profile example from the Zapret2 preset notes, without Windows
     // capture flags. YouTube is matched first; everything else is the next profile.
     $youtube = zapret2_list_group(['list-google.txt', 'list-user.txt']);
-    $skipExclude = zapret2_list_arg('--hostlist-exclude', 'list-exclude.txt');
+    $skipExclude = zapret2_list_opt('--hostlist-exclude', 'list-exclude.txt');
     $ttl = 'ip_autottl=-2,3-20:ip6_autottl=-2,3-20';
+    $youtubeTls = $youtube === [] ? [] : array_merge(
+        [
+            '--new',
+            '--name=YouTube TLS',
+            '--filter-tcp=443', '--filter-l7=tls',
+        ],
+        $youtube,
+        [
+            '--out-range=-d10', '--payload=tls_client_hello',
+            '--lua-desync=fake:blob=fake_default_tls:tcp_md5:repeats=11:tls_mod=rnd,dupsid,sni=www.google.com',
+            '--lua-desync=multidisorder:pos=1,midsld',
+        ]
+    );
+    $youtubeQuic = $youtube === [] ? [] : array_merge(
+        [
+            '--new',
+            '--name=YouTube QUIC',
+            '--filter-udp=443', '--filter-l7=quic',
+        ],
+        $youtube,
+        [
+            '--out-range=-d10', '--payload=quic_initial',
+            '--lua-desync=fake:blob=quic_google:repeats=11',
+        ]
+    );
 
-    return array_merge(zapret2_flowseal_globals(), [
-        '--blob=zero:0x00000000000000000000000000000000',
-        '--name=HTTP',
-        '--filter-tcp=80', '--filter-l7=http', $skipExclude,
-        '--out-range=-d10', '--payload=http_req',
-        '--lua-desync=fake:blob=fake_default_http:' . $ttl . ':tcp_md5',
-        '--lua-desync=fakedsplit:' . $ttl . ':tcp_md5',
-        '--new',
-        '--name=YouTube TLS',
-        '--filter-tcp=443', '--filter-l7=tls', ...$youtube,
-        '--out-range=-d10', '--payload=tls_client_hello',
-        '--lua-desync=fake:blob=fake_default_tls:tcp_md5:repeats=11:tls_mod=rnd,dupsid,sni=www.google.com',
-        '--lua-desync=multidisorder:pos=1,midsld',
-        '--new',
-        '--name=Other TLS',
-        '--filter-tcp=443-65535', '--filter-l7=tls', $skipExclude,
-        '--out-range=-d10', '--payload=tls_client_hello',
-        '--lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000:repeats=6',
-        '--lua-desync=multidisorder:pos=midsld',
-        '--new',
-        '--name=YouTube QUIC',
-        '--filter-udp=443', '--filter-l7=quic', ...$youtube,
-        '--out-range=-d10', '--payload=quic_initial',
-        '--lua-desync=fake:blob=quic_google:repeats=11',
-        '--new',
-        '--name=Other QUIC',
-        '--filter-udp=443-65535', '--filter-l7=quic', $skipExclude,
-        '--out-range=-d10', '--payload=quic_initial',
-        '--lua-desync=fake:blob=fake_default_quic:repeats=11',
-        '--new',
-        '--name=Discord and STUN',
-        '--filter-udp=443-65535', '--filter-l7=discord,stun',
-        '--out-range=-d10', '--payload=stun,discord_ip_discovery',
-        '--lua-desync=fake:blob=zero:repeats=2',
-    ]);
+    return array_merge(
+        zapret2_flowseal_globals(),
+        [
+            '--blob=zero:0x00000000000000000000000000000000',
+            '--name=HTTP',
+            '--filter-tcp=80', '--filter-l7=http',
+        ],
+        $skipExclude,
+        [
+            '--out-range=-d10', '--payload=http_req',
+            '--lua-desync=fake:blob=fake_default_http:' . $ttl . ':tcp_md5',
+            '--lua-desync=fakedsplit:' . $ttl . ':tcp_md5',
+        ],
+        $youtubeTls,
+        [
+            '--new',
+            '--name=Other TLS',
+            '--filter-tcp=443-65535', '--filter-l7=tls',
+        ],
+        $skipExclude,
+        [
+            '--out-range=-d10', '--payload=tls_client_hello',
+            '--lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000:repeats=6',
+            '--lua-desync=multidisorder:pos=midsld',
+        ],
+        $youtubeQuic,
+        [
+            '--new',
+            '--name=Other QUIC',
+            '--filter-udp=443-65535', '--filter-l7=quic',
+        ],
+        $skipExclude,
+        [
+            '--out-range=-d10', '--payload=quic_initial',
+            '--lua-desync=fake:blob=fake_default_quic:repeats=11',
+            '--new',
+            '--name=Discord and STUN',
+            '--filter-udp=443-65535', '--filter-l7=discord,stun',
+            '--out-range=-d10', '--payload=stun,discord_ip_discovery',
+            '--lua-desync=fake:blob=zero:repeats=2',
+        ]
+    );
 }
 
 function zapret2_orchestrator_argv(): array
 {
-    $exclude = zapret2_list_arg('--hostlist', 'list-exclude.txt');
-    $skipExclude = zapret2_list_arg('--hostlist-exclude', 'list-exclude.txt');
-    $video = zapret2_list_arg('--hostlist', 'list-googlevideo.txt');
+    $excludeArgs = zapret2_list_opt('--hostlist', 'list-exclude.txt');
+    $skipExclude = zapret2_list_opt('--hostlist-exclude', 'list-exclude.txt');
+    $videoArgs = zapret2_list_opt('--hostlist', 'list-googlevideo.txt');
+    $video = $videoArgs[0] ?? '';
+    // An empty hostlist file matches every flow in dvtws2. Omit the profile
+    // instead of handing it a blank list. My names stay on the rotating
+    // strategy even when the same name is excluded or pinned as a video CDN.
+    $userSkip = zapret2_list_opt('--hostlist-exclude', 'list-user.txt')[0] ?? '';
+    $excludeTcp = [];
+    $excludeUdp = [];
+    if ($excludeArgs !== []) {
+        $excludeTcp = array_merge(['--filter-tcp=80,443-65535'], $excludeArgs, $userSkip === '' ? [] : [$userSkip], ['--lua-desync=pass']);
+        $excludeUdp = array_merge(['--filter-udp=443-65535'], $excludeArgs, $userSkip === '' ? [] : [$userSkip], ['--lua-desync=pass']);
+    }
+    $videoProfiles = zapret2_orch_video_argv($video, $userSkip);
+    $quicVideo = zapret2_list_count('list-googlevideo.txt') > 0
+        ? array_merge(
+            ['--new', '--filter-udp=443-65535', '--filter-l7=quic', $video],
+            $userSkip === '' ? [] : [$userSkip],
+            ['--payload=quic_initial', '--lua-desync=fake:blob=quic_google:repeats=11']
+        )
+        : [];
     // key= splits the memory of http/tls/quic/discord so a restart restores the right one.
-    // pfSense diverts outbound only, so circular must see post-hello packets and use
-    // z2_* detectors that can lock from client ACKs / UDP out counts without replies.
+    // pfSense diverts outbound only. The handshake ACK is not a success: z2_success_detector
+    // waits for a reply after the request, and a stall or client RST counts as a failure.
     $circular = static function (string $key): string {
-        return '--lua-desync=circular:fails=5:time=60:retrans=3:maxseq=4096:inseq=2048:udp_out=0'
+        return '--lua-desync=circular:fails=3:time=60:retrans=3:maxseq=4096:inseq=2048:udp_out=0'
             . ':success_detector=z2_success_detector:failure_detector=z2_failure_detector'
             . ':key=' . $key;
     };
@@ -586,23 +670,24 @@ function zapret2_orchestrator_argv(): array
         '--filter-udp=443-65535', zapret2_local_ipset_arg(), '--lua-desync=pass',
         '--new',
         // Banks, government, Yandex, VK, stores: do not touch.
-        '--filter-tcp=80,443-65535', $exclude, '--lua-desync=pass',
-        '--new',
-        '--filter-udp=443-65535', $exclude, '--lua-desync=pass',
-        '--new',
+        // My names are excluded here so they still reach the rotator.
+        // An empty Exclusions file is omitted: dvtws2 would pass every name.
+        ],
+        $excludeTcp === [] ? [] : array_merge($excludeTcp, ['--new'], $excludeUdp, ['--new']),
+        [
         // HTTP. circular watches the stream; only the strategies stay on http_req.
-        '--filter-tcp=80', '--filter-l7=http', $skipExclude,
+        '--filter-tcp=80', '--filter-l7=http',
+        ],
+        $skipExclude,
+        [
         '--out-range=-s34228',
         $circular('http'),
         '--out-range=-d10', '--payload=http_req',
         ],
         zapret2_orch_channel('http'),
-        [
-        '--new',
-        // Video CDN. The youtube.com page uses the rotating strategy. A downloaded
-        // list pins googlevideo to YouTube WS; otherwise a google fake and a split.
-        ],
-        zapret2_orch_video_argv($video),
+        // Video CDN. The youtube.com page uses the rotating strategy. A name in
+        // My names is not pinned. An empty list adds nothing.
+        $videoProfiles === [] ? [] : array_merge(['--new'], $videoProfiles),
         [
         '--new',
         // No hostlist here. A Chrome ClientHello is larger than one packet, and the
@@ -616,10 +701,8 @@ function zapret2_orchestrator_argv(): array
         '--out-range=-d10', '--payload=tls_client_hello',
         ],
         zapret2_orch_channel('tls'),
+        $quicVideo,
         [
-        '--new',
-        '--filter-udp=443-65535', '--filter-l7=quic', $video, '--payload=quic_initial',
-        '--lua-desync=fake:blob=quic_google:repeats=11',
         '--new',
         '--filter-udp=443-65535', '--filter-l7=quic',
         '--out-range=-n32',
@@ -637,8 +720,13 @@ function zapret2_orchestrator_argv(): array
     );
 }
 
-function zapret2_orch_video_argv(string $video): array
+function zapret2_orch_video_argv(string $video, string $userSkip = ''): array
 {
+    // dvtws2 treats an empty --hostlist as "every host". Skip the profile then,
+    // or clearing Video CDN would pin window size 1 on all TCP and skip learning.
+    if (zapret2_list_count('list-googlevideo.txt') < 1) {
+        return [];
+    }
     // YouTube WS rewrites the SYN window, then the ClientHello. filter-l7=tls
     // hides the SYN, because the handshake is not known yet. The host list and
     // ipcache still limit this profile to video CDN names.
@@ -657,7 +745,11 @@ function zapret2_orch_video_argv(string $video): array
             '--lua-desync=multidisorder:pos=1,midsld',
         ];
     }
-    $argv = ['--filter-tcp=443-65535', $video, '--out-range=-d10'];
+    $argv = ['--filter-tcp=443-65535', $video];
+    if ($userSkip !== '') {
+        $argv[] = $userSkip;
+    }
+    $argv[] = '--out-range=-d10';
     if ($syn === []) {
         array_splice($argv, 1, 0, ['--filter-l7=tls']);
     }
@@ -762,11 +854,94 @@ function zapret2_orch_read_strategies(): array
     return $out;
 }
 
+function zapret2_orch_strategy_rank(array $group): int
+{
+    $text = implode("\n", $group);
+    $fake = str_contains($text, '--lua-desync=fake:') || str_contains($text, '--lua-desync=hostfakesplit:');
+    $split = str_contains($text, '--lua-desync=multisplit:')
+        || str_contains($text, '--lua-desync=multidisorder:')
+        || str_contains($text, '--lua-desync=fakedsplit:')
+        || str_contains($text, '--lua-desync=fakeddisorder:');
+    // Flowseal presets send a fake ClientHello and then split the real one.
+    if ($fake && $split) {
+        return 0;
+    }
+    // A split, disorder or syndata still changes the handshake. A bare resend does not.
+    if ($split || str_contains($text, '--lua-desync=syndata:') || str_contains($text, '--lua-desync=hostfakesplit:')) {
+        return 1;
+    }
+
+    return 2;
+}
+
+function zapret2_orch_prefer_order(array $lines): array
+{
+    $groups = [];
+    $current = [];
+    $currentN = null;
+    $flush = static function () use (&$groups, &$current, &$currentN): void {
+        if ($current === []) {
+            return;
+        }
+        $groups[] = $current;
+        $current = [];
+        $currentN = null;
+    };
+    foreach ($lines as $line) {
+        if (!preg_match('/(?:^|:)strategy=(\d+)/', $line, $match)) {
+            $flush();
+            $groups[] = [$line];
+            continue;
+        }
+        $n = (int) $match[1];
+        if ($currentN !== null && $n !== $currentN) {
+            $flush();
+        }
+        $currentN = $n;
+        $current[] = $line;
+    }
+    $flush();
+
+    $ranked = [];
+    foreach ($groups as $index => $group) {
+        $ranked[] = ['rank' => zapret2_orch_strategy_rank($group), 'index' => $index, 'group' => $group];
+    }
+    usort($ranked, static function (array $a, array $b): int {
+        return $a['rank'] <=> $b['rank'] ?: $a['index'] <=> $b['index'];
+    });
+
+    $out = [];
+    $number = 0;
+    foreach ($ranked as $item) {
+        $numbered = false;
+        foreach ($item['group'] as $line) {
+            if (preg_match('/(?:^|:)strategy=\d+/', $line)) {
+                $numbered = true;
+                break;
+            }
+        }
+        if ($numbered) {
+            $number++;
+        }
+        foreach ($item['group'] as $line) {
+            if ($numbered) {
+                $line = preg_replace('/:strategy=\d+/', '', $line) . ':strategy=' . $number;
+            }
+            $out[] = $line;
+        }
+    }
+
+    return $out;
+}
+
 function zapret2_orch_channel(string $name): array
 {
     $loaded = zapret2_orch_read_strategies();
     if (!empty($loaded[$name])) {
-        return $loaded[$name];
+        if ($name === 'video') {
+            return $loaded[$name];
+        }
+        return zapret2_orch_prefer_order($loaded[$name]);
     }
     return zapret2_orch_builtin_strategies()[$name] ?? [];
 }
@@ -797,30 +972,43 @@ function zapret2_flowseal_argv(string $profile): array
         );
     }
     if ($spec['mode'] === 'voice') {
-        return array_merge(zapret2_flowseal_globals(), [
-            '--filter-tcp=443-65535', '--filter-l7=tls',
-            zapret2_list_arg('--hostlist', 'list-discord.txt'),
-            '--out-range=-d10', '--payload=tls_client_hello',
-            '--lua-desync=multisplit:pos=2,midsld-2:seqovl=1:seqovl_pattern=tls_google:optional',
-            '--new',
-            '--filter-udp=19294-19344,50000-65535', '--filter-l7=discord,stun',
-            '--lua-desync=fake:blob=quic_google:repeats=6',
-        ]);
+        $discordList = zapret2_list_opt('--hostlist', 'list-discord.txt');
+        return array_merge(
+            zapret2_flowseal_globals(),
+            $discordList === [] ? [] : array_merge(
+                ['--filter-tcp=443-65535', '--filter-l7=tls'],
+                $discordList,
+                [
+                    '--out-range=-d10', '--payload=tls_client_hello',
+                    '--lua-desync=multisplit:pos=2,midsld-2:seqovl=1:seqovl_pattern=tls_google:optional',
+                    '--new',
+                ]
+            ),
+            [
+                '--filter-udp=19294-19344,50000-65535', '--filter-l7=discord,stun',
+                '--lua-desync=fake:blob=quic_google:repeats=6',
+            ]
+        );
     }
-    $discordList = zapret2_list_arg('--hostlist', 'list-discord.txt');
-    return array_merge(zapret2_flowseal_globals(), [
-        '--filter-tcp=443-65535', '--filter-l7=tls', $discordList,
-        '--in-range=-s5556', '--out-range=-d10', '--payload=tls_client_hello',
-        '--lua-desync=circular:fails=2:time=300',
-        '--lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-1000:tcp_md5:repeats=4:strategy=1',
-        '--lua-desync=fake:blob=tls_google:tcp_ts=-1000:repeats=6:strategy=2',
-        '--lua-desync=fake:blob=tls_vk:tcp_ts=-1000:repeats=6:strategy=2',
-        '--lua-desync=fake:blob=tls_google:tcp_ts=-1000:repeats=6:strategy=3',
-        '--lua-desync=multisplit:pos=1,midsld:seqovl=681:seqovl_pattern=tls_google:strategy=3:optional',
-        '--new',
-        '--filter-udp=443-65535', '--filter-l7=quic', $discordList, '--payload=quic_initial',
-        '--lua-desync=fake:blob=quic_google:repeats=11',
-        '--new',
+    $discordList = zapret2_list_opt('--hostlist', 'list-discord.txt');
+    $discordTcp = $discordList === [] ? [] : array_merge(
+        ['--filter-tcp=443-65535', '--filter-l7=tls'],
+        $discordList,
+        [
+            '--in-range=-s5556', '--out-range=-d10', '--payload=tls_client_hello',
+            '--lua-desync=circular:fails=2:time=300',
+            '--lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-1000:tcp_md5:repeats=4:strategy=1',
+            '--lua-desync=fake:blob=tls_google:tcp_ts=-1000:repeats=6:strategy=2',
+            '--lua-desync=fake:blob=tls_vk:tcp_ts=-1000:repeats=6:strategy=2',
+            '--lua-desync=fake:blob=tls_google:tcp_ts=-1000:repeats=6:strategy=3',
+            '--lua-desync=multisplit:pos=1,midsld:seqovl=681:seqovl_pattern=tls_google:strategy=3:optional',
+            '--new',
+            '--filter-udp=443-65535', '--filter-l7=quic',
+        ],
+        $discordList,
+        ['--payload=quic_initial', '--lua-desync=fake:blob=quic_google:repeats=11', '--new']
+    );
+    return array_merge(zapret2_flowseal_globals(), $discordTcp, [
         '--filter-udp=19294-19344,50000-65535', '--filter-l7=discord,stun',
         '--lua-desync=fake:blob=quic_vk:repeats=6',
     ]);
@@ -991,10 +1179,10 @@ function zapret2_build_command(): string
 
         // Legacy profiles: a hostlist limits the only profile to those names.
         // Several --hostlist options match any of them.
-        if (($cfg['discord_enabled'] ?? '') === 'on') {
+        if (($cfg['discord_enabled'] ?? '') === 'on' && zapret2_hostfile_count(ZAPRET2_DISCORD_HOSTLIST) > 0) {
             $parts[] = '--hostlist=' . escapeshellarg(ZAPRET2_DISCORD_HOSTLIST);
         }
-        if (($cfg['youtube_enabled'] ?? '') === 'on') {
+        if (($cfg['youtube_enabled'] ?? '') === 'on' && zapret2_hostfile_count(ZAPRET2_YOUTUBE_HOSTLIST) > 0) {
             $parts[] = '--hostlist=' . escapeshellarg(ZAPRET2_YOUTUBE_HOSTLIST);
         }
         if ((($cfg['discord_enabled'] ?? '') === 'on' || ($cfg['youtube_enabled'] ?? '') === 'on')
@@ -1451,7 +1639,7 @@ function zapret2_read_learned(): array
             continue;
         }
         $n = (int) $m[3];
-        if ($n < 1 || $n > 16) {
+        if ($n < 1 || $n > 64) {
             continue;
         }
         $rows[] = [
@@ -2622,7 +2810,7 @@ function zapret2_list_catalog(): array
         'user' => [
             'file'   => 'list-user.txt',
             'title'  => 'My names',
-            'help'   => 'These names take the YouTube strategy in Flowseal and preset profiles. They are also added when a legacy profile is limited to YouTube or Discord. The Orchestrator already handles every name that is not excluded. A name here is handled even when it is also in Exclusions.',
+            'help'   => 'These names take the YouTube strategy in Flowseal and preset profiles. They are also added when a legacy profile is limited to YouTube or Discord. The Orchestrator learns them on the rotating strategy, including when the same name is in Exclusions or Video CDN.',
             'update' => false,
         ],
         'google' => [
@@ -2634,7 +2822,7 @@ function zapret2_list_catalog(): array
         'video' => [
             'file'   => 'list-googlevideo.txt',
             'title'  => 'Video CDN',
-            'help'   => 'The Orchestrator uses a fixed strategy for these names before it tries the rotating one. Add a CDN name here when the site opens but the video stalls.',
+            'help'   => 'The Orchestrator uses a fixed strategy for these names before it tries the rotating one. Add a CDN name here when the site opens but the video stalls. An empty list is not installed: dvtws2 would otherwise use this strategy for every connection. A name that is also in My names stays on the rotating strategy.',
             'update' => false,
         ],
         'discord' => [
@@ -2778,17 +2966,19 @@ function zapret2_list_count(string $file): int
     return count(zapret2_list_domains_in($file));
 }
 
+function zapret2_hostfile_count(string $path): int
+{
+    if (!is_file($path)) {
+        return 0;
+    }
+    return count(zapret2_list_parse((string) file_get_contents($path))['domains']);
+}
+
 function zapret2_list_group(array $files): array
 {
     $args = [];
     foreach ($files as $file) {
-        if (!preg_match('/^list-[a-z0-9]+\.txt$/', $file)) {
-            continue;
-        }
-        if ($file === 'list-user.txt' && zapret2_list_count($file) === 0) {
-            continue;
-        }
-        $args[] = zapret2_list_arg('--hostlist', $file);
+        $args = array_merge($args, zapret2_list_opt('--hostlist', $file));
     }
     return $args;
 }
@@ -4644,8 +4834,14 @@ function zapret2_domain_diagnose(string $raw): array
     $lines[] = $listed === []
         ? gettext('Not on Exclusions, My names, Google, Video CDN, or Discord.')
         : sprintf(gettext('Lists: %s.'), implode(', ', $listed));
-    if ($mode === 'orchestrator' && $cover['video'] === '' && ($cover['user'] !== '' || $cover['google'] !== '' || $cover['discord'] !== '')) {
-        $lines[] = gettext('The Orchestrator ignores My names, Google, and Discord. Those lists are for Flowseal profiles.');
+    if ($mode === 'orchestrator' && ($cover['google'] !== '' || $cover['discord'] !== '')) {
+        $lines[] = gettext('The Orchestrator ignores Google and Discord. Those lists are for Flowseal profiles.');
+    }
+    if ($mode === 'orchestrator' && $cover['user'] !== '') {
+        $lines[] = gettext('My names keeps this host on the rotating strategy, even when it is also on Exclusions or Video CDN.');
+    }
+    if ($mode === 'orchestrator' && zapret2_list_count('list-googlevideo.txt') < 1) {
+        $lines[] = gettext('Video CDN list is empty, so the fixed strategy is not installed.');
     }
     if ($lookup['a'] === [] && $lookup['aaaa'] === []) {
         $lines[] = gettext('The name does not resolve.');
@@ -4687,7 +4883,7 @@ function zapret2_domain_diagnose(string $raw): array
             $cover['exclude']
         );
         $level = 'danger';
-    } elseif ($mode === 'orchestrator' && $cover['video'] !== '' && !$youtubeCdn) {
+    } elseif ($mode === 'orchestrator' && $cover['video'] !== '' && $cover['user'] === '' && !$youtubeCdn) {
         $summary = sprintf(
             gettext('This name is on the Video CDN list (%1$s). The Orchestrator does not rotate strategies for it. TCP is pinned to %2$s, and QUIC is pinned to one Google fake. A saved HTTPS strategy is ignored. Remove the name from Video CDN if the site itself does not open. That list is for a page that already opens while the video stalls.'),
             $cover['video'],
@@ -4712,7 +4908,7 @@ function zapret2_domain_diagnose(string $raw): array
             );
         }
         $level = 'danger';
-    } elseif ($mode === 'orchestrator' && $cover['video'] !== '') {
+    } elseif ($mode === 'orchestrator' && $cover['video'] !== '' && $cover['user'] === '') {
         $summary = sprintf(
             gettext('This is a YouTube CDN name (%s), so the fixed Video CDN strategy is the one the Orchestrator means to use: %s. It does not rotate.'),
             $cover['video'],

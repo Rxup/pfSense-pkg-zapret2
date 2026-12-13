@@ -47,14 +47,14 @@ Local, loopback, and link-local destinations are never diverted (IPFW table 2).
 
 ### Lists
 
-Host lists that `dvtws2` reads, edited under **Lists**:
+Host lists that `dvtws2` reads, edited under **Lists**. An empty file matches every name, so a cleared list is not passed to the engine.
 
 | List | Role |
 |------|------|
 | Exclusions | Names Zapret does not touch. A name covers its subdomains. Can be replaced from a downloaded list (manual, daily, or weekly). Names you add are appended again after a download. |
-| My names | Take the YouTube strategy in Flowseal and preset profiles. Also included when a legacy profile is limited to YouTube or Discord. |
+| My names | Take the YouTube strategy in Flowseal and preset profiles. Also included when a legacy profile is limited to YouTube or Discord. The Orchestrator learns these names on the rotating strategy, including when the same name is in Exclusions or Video CDN. |
 | Google | YouTube and Google names for the YouTube part of Flowseal and the preset. |
-| Video CDN | YouTube WS in the Orchestrator, before the rotating strategy. Without a downloaded list this is a google fake plus a split. |
+| Video CDN | YouTube WS in the Orchestrator, before the rotating strategy. Without a downloaded list this is a google fake plus a split. An empty list is not installed. |
 | Discord | Discord names. Voice and video use UDP ports and do not depend on this list. |
 
 ### Steer
@@ -69,12 +69,12 @@ Only the Orchestrator profile writes this list. Each site or IP address keeps on
 
 pfSense diverts outbound packets only, so the router never sees the server reply. With strict detection on (the default), a connection counts toward a lock when:
 
-- **TCP** — the client ACK advances by about 2 KB, which means the server sent data, or the client itself sends about 4 KB
+- **TCP** — after the client sends the request, its ACK advances by about 64 KB, or the client closes cleanly after about 2 KB and did not retransmit. A TLS handshake, or a body that dies around 16 KB, is not a success.
 - **QUIC and Discord** — about 8 outbound UDP packets. Missing inbound packets are not treated as a failure
 
 The rewrite strategies still run only on the HTTP request, TLS ClientHello, or QUIC Initial. `circular` watches a wider outbound range so those later packets can be counted, then leaves the flow alone.
 
-A retransmitted request counts as a failure. With strict detection off, a connection that has not failed yet counts immediately. An encrypted block page can still look like a success, because the page body is not readable.
+A retransmitted request counts as a failure. So does a client reset while the reply has not arrived. Three such failures within a minute switch to the next strategy. A strategy that was already saved is forgotten after three failures and tried again from the next one. With strict detection off, a connection that has not failed yet counts immediately. An encrypted block page can still look like a success, because the page body is not readable.
 
 Lines are in the log (`zapret2-learn`). After a restart the first one is `started, N saved strategies, … outbound detectors`. A site that is still being tried logs `pass`; a site that was stored logs `saved`.
 
