@@ -28,7 +28,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-ZAPRET2_VERSION="v1.0.8"
+ZAPRET2_VERSION="v1.0.9"
 ZAPRET2_URL="https://github.com/bol-van/zapret2/releases/download/${ZAPRET2_VERSION}/zapret2-${ZAPRET2_VERSION}.tar.gz"
 
 PLUGIN_DIR="$(cd "$(dirname "$0")"; pwd)"
@@ -151,6 +151,14 @@ install -m 0644 "$PLUGIN_DIR/files/usr/local/www/zapret2/zapret2_steer.php" \
     /usr/local/www/zapret2/zapret2_steer.php
 install -m 0644 "$PLUGIN_DIR/files/usr/local/www/zapret2/zapret2_diag.php" \
     /usr/local/www/zapret2/zapret2_diag.php
+install -m 0644 "$PLUGIN_DIR/files/usr/local/www/zapret2/zapret2_order.php" \
+    /usr/local/www/zapret2/zapret2_order.php
+install -d /usr/local/www/widgets/include
+install -d /usr/local/www/widgets/widgets
+install -m 0644 "$PLUGIN_DIR/files/usr/local/www/widgets/include/zapret2.inc" \
+    /usr/local/www/widgets/include/zapret2.inc
+install -m 0644 "$PLUGIN_DIR/files/usr/local/www/widgets/widgets/zapret2.widget.php" \
+    /usr/local/www/widgets/widgets/zapret2.widget.php
 install -d /usr/local/www/shortcuts
 install -m 0644 "$PLUGIN_DIR/files/usr/local/www/shortcuts/pkg_zapret2.inc" \
     /usr/local/www/shortcuts/pkg_zapret2.inc

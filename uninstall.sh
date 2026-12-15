@@ -92,6 +92,9 @@ rm -f /usr/local/www/zapret2/zapret2_log.php
 rm -f /usr/local/www/zapret2/zapret2_lists.php
 rm -f /usr/local/www/zapret2/zapret2_steer.php
 rm -f /usr/local/www/zapret2/zapret2_diag.php
+rm -f /usr/local/www/zapret2/zapret2_order.php
+rm -f /usr/local/www/widgets/include/zapret2.inc
+rm -f /usr/local/www/widgets/widgets/zapret2.widget.php
 rm -f /usr/local/www/shortcuts/pkg_zapret2.inc
 rmdir /usr/local/www/zapret2 2>/dev/null && true
 
@@ -152,19 +155,51 @@ require_once('/etc/inc/config.inc');
 require_once('/etc/inc/functions.inc');
 global \$config;
 
-// Remove menu entry
+// Remove every Zapret2 menu item, both services, and the dashboard widget.
 if (is_array(\$config['installedpackages']['menu'] ?? null)) {
     \$before = count(\$config['installedpackages']['menu']);
     \$config['installedpackages']['menu'] = array_values(array_filter(
         \$config['installedpackages']['menu'],
         function(\$m) {
-            \$name = \$m['name'] ?? '';
-            return \$name !== 'Zapret2' && \$name !== 'Telegram Proxy';
+            \$url = is_array(\$m) ? (string) (\$m['url'] ?? '') : '';
+            return !str_starts_with(\$url, '/zapret2/');
         }
     ));
     if (count(\$config['installedpackages']['menu']) < \$before) {
-        echo 'Menu entry removed' . PHP_EOL;
+        echo 'Menu entries removed' . PHP_EOL;
     }
+}
+if (is_array(\$config['installedpackages']['service'] ?? null)) {
+    \$config['installedpackages']['service'] = array_values(array_filter(
+        \$config['installedpackages']['service'],
+        function(\$service) {
+            \$name = is_array(\$service) ? (string) (\$service['name'] ?? '') : '';
+            return \$name !== 'zapret2' && \$name !== 'zapret2_tgproxy';
+        }
+    ));
+    echo 'Service entries removed' . PHP_EOL;
+}
+unset(\$config['installedpackages']['zapret2_tgproxy']);
+\$strip = function (\$sequence) {
+    \$keep = [];
+    foreach (explode(',', (string) \$sequence) as \$item) {
+        if (\$item === '' || str_starts_with(\$item, 'zapret2:')) {
+            continue;
+        }
+        \$keep[] = \$item;
+    }
+    return implode(',', \$keep);
+};
+if (isset(\$config['widgets']['sequence'])) {
+    \$config['widgets']['sequence'] = \$strip(\$config['widgets']['sequence']);
+}
+if (is_array(\$config['system']['user'] ?? null)) {
+    foreach (\$config['system']['user'] as &\$user) {
+        if (isset(\$user['widgets']['sequence'])) {
+            \$user['widgets']['sequence'] = \$strip(\$user['widgets']['sequence']);
+        }
+    }
+    unset(\$user);
 }
 
 // Remove package config

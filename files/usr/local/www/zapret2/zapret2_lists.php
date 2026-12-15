@@ -46,6 +46,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         );
     } elseif ($act === 'update') {
         $result = zapret2_list_refresh_exclude(true);
+    } elseif ($act === 'profile') {
+        $result = zapret2_list_save_profile($listId, (string) ($_POST['profile'] ?? ''));
     } else {
         $result = ['ok' => false, 'message' => gettext('Unknown action.')];
     }
@@ -95,10 +97,57 @@ if ($action_ok && $action_message !== '') {
 
 <div class="panel panel-default">
     <div class="panel-heading">
+        <h2 class="panel-title"><?= gettext('Profile for each list') ?></h2>
+    </div>
+    <div class="panel-body" style="padding:15px 20px">
+        <p class="text-muted"><?= gettext('Exclusions are passed through and have no profile. The other lists show the profile the Orchestrator runs for those names.') ?></p>
+        <table class="table table-striped table-condensed" style="margin-bottom:0">
+            <thead>
+                <tr>
+                    <th><?= gettext('List') ?></th>
+                    <th><?= gettext('Running profile') ?></th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td><?= htmlspecialchars(gettext($catalog['exclude']['title'])) ?></td>
+                    <td><?= gettext('Passed through') ?></td>
+                </tr>
+                <?php foreach (zapret2_list_profile_ids() as $profileList): ?>
+                <tr>
+                    <td><a href="/zapret2/zapret2_lists.php?list=<?= htmlspecialchars($profileList) ?>"><?= htmlspecialchars(gettext($catalog[$profileList]['title'])) ?></a></td>
+                    <td><?= htmlspecialchars(zapret2_list_running_text($profileList)) ?></td>
+                </tr>
+                <?php endforeach; ?>
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<div class="panel panel-default">
+    <div class="panel-heading">
         <h2 class="panel-title"><?= htmlspecialchars(gettext($meta['title'])) ?></h2>
     </div>
     <div class="panel-body" style="padding:15px 20px">
         <p class="text-muted" style="margin-bottom:12px"><?= htmlspecialchars(gettext($meta['help'])) ?></p>
+        <?php if ($listId !== 'exclude'):
+            $profileOptions = zapret2_list_profile_options();
+            $profileChoice = zapret2_list_profile_effective($listId);
+        ?>
+        <form method="post" action="<?= htmlspecialchars($self) ?>" class="zapret2-post" style="margin-bottom:15px">
+            <input type="hidden" name="list" value="<?= htmlspecialchars($listId) ?>">
+            <input type="hidden" name="act" value="profile">
+            <label for="profile"><?= gettext('Profile') ?></label>
+            <div>
+                <select name="profile" id="profile" class="form-control" style="max-width:520px;display:inline-block">
+                    <?php foreach ($profileOptions as $value => $label): ?>
+                        <option value="<?= htmlspecialchars($value) ?>" <?= $value === $profileChoice ? 'selected' : '' ?>><?= htmlspecialchars($label) ?></option>
+                    <?php endforeach; ?>
+                </select>
+                <button type="submit" class="btn btn-primary" style="margin-left:6px"><?= gettext('Save profile') ?></button>
+            </div>
+        </form>
+        <?php endif; ?>
         <p style="margin-bottom:12px">
             <?= sprintf(gettext('%s names.'), number_format(count($parsed['domains']))) ?>
             <?php if ($listId === 'exclude' && $keepCount > 0): ?>

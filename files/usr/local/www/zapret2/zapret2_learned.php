@@ -76,7 +76,13 @@ $confirm = json_encode(gettext('Forget every learned site and restart Zapret2?')
                     <tr>
                         <td><code><?= htmlspecialchars($row['host']) ?></code></td>
                         <td><?= htmlspecialchars(zapret2_learned_channel($row['askey'])) ?></td>
-                        <td><?= htmlspecialchars((string) $row['strategy'] . ' — ' . zapret2_learned_strategy_name($row['askey'], $row['strategy'])) ?></td>
+                        <?php
+                        $brief = zapret2_orch_strategy_brief($row['askey'], $row['strategy']);
+                        if ($brief === '') {
+                            $brief = zapret2_learned_strategy_name($row['askey'], $row['strategy']);
+                        }
+                        ?>
+                        <td><?= htmlspecialchars((string) $row['strategy'] . ' — ' . $brief) ?></td>
                     </tr>
                 <?php endforeach; ?>
                 </tbody>

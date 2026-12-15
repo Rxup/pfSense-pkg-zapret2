@@ -2,18 +2,21 @@
 
 **Status: experimental**
 
-A pfSense GUI package for [zapret2](https://github.com/bol-van/zapret2) v1.0.8, a DPI bypass tool. On FreeBSD/pfSense the engine is `dvtws2` (a divert-socket program). `nfqws` and `tpws` are Linux-only and are not used here. `install.sh` replaces `dvtws2` and the bundled Lua files when the installed engine is not v1.0.8.
+A pfSense GUI package for [zapret2](https://github.com/bol-van/zapret2) v1.0.9, a DPI bypass tool. On FreeBSD/pfSense the engine is `dvtws2` (a divert-socket program). `nfqws` and `tpws` are Linux-only and are not used here. `install.sh` replaces `dvtws2` and the bundled Lua files when the installed engine is not v1.0.9.
 
-The package adds two menu entries:
+The package adds two services, Zapret2 (`dvtws2`) and Telegram Proxy (its own rc script and pid file). Menu entries:
 
-- **Services → Zapret2** — DPI bypass: profiles, host lists, selective routing, learned strategies, domain diagnosis, log
-- **Services → Telegram Proxy** — a local MTProxy or SOCKS5 for Telegram clients on the LAN
+- **Services** — Zapret2, Zapret2 Lists, Zapret2 Steer, Zapret2 Order, Telegram Proxy
+- **Status** — Zapret2 Learned, Zapret2 Log, Telegram Proxy Log. Status → Services shows both services.
+- **Diagnostics** — Zapret2 Diagnose, Telegram Proxy Diagnose
+
+The dashboard widget **Zapret2** shows whether each service is running and, for the Orchestrator, which strategy number a new site starts on.
 
 ---
 
 ## Zapret2
 
-Tabs on **Services → Zapret2**: Settings, Lists, Steer, Learned, Diagnose, Log.
+Tabs on **Services → Zapret2**: Settings, Lists, Steer, Learned, Order, Diagnose, Log.
 
 ### Settings
 
@@ -29,13 +32,13 @@ Tabs on **Services → Zapret2**: Settings, Lists, Steer, Learned, Diagnose, Log
 |------|----------------|
 | Flowseal | Translations of [zapret-discord-youtube](https://github.com/flowseal/zapret-discord-youtube) onto `dvtws2`. Discord, YouTube/Google, other TLS, QUIC, and Discord voice each get their own strategy. These presets already carry the host lists. |
 | Zapret2 preset | YouTube and Google first, then everything else, plus a Discord/STUN profile. |
-| Orchestrator | Rotates strategies per site (`circular` on HTTP, TLS, QUIC, and Discord). A strategy is saved after several clean connections and forgotten after several failures. Video CDN names use YouTube WS (`wssize` on the SYN, then `multidisorder`) and are not learned. |
+| Orchestrator | Rotates strategies per site (`circular` on HTTP, TLS, QUIC, and Discord). A strategy is saved after several clean connections and forgotten after several failures. Each host list except Exclusions can pin one Flowseal strategy or the window-restore profile. Video CDN uses window restore by default: `wssize_fixer` on the SYN, then `multidisorder`. |
 | Legacy | One strategy for the whole divert (multisplit, fake TLS, multidisorder, window size, SYN data, TLS ClientHello clone). |
 | Custom | Arguments you type, passed through as printable text. |
 
 Orchestrator options (used only by that profile): strict success detection, a debug stream in the log, a Discord failure notice, how many successes lock a strategy, and how many failures forget it. Defaults are 3 and 3. What counts as a clean connection is described under **Learned**.
 
-**Update strategies** runs `orch-strategies-fetch.sh`. It downloads the Zapret2 UI circular preset and the Flowseal 2.0.0-rc3 bats (ALT, ALT4, ALT5, ALT11, ALT13, ALT14, FAKE TLS AUTO). A line is kept only when `dvtws2` already implements that function (`fake`, `multisplit`, `udplen`, `pktmod`, and the other stock verbs). Windows-only Lua such as `wssize_compensate` and `quic_upgrade` is dropped, and a profile that uses one of those is dropped with it. Blob files come from the zapret2 v1.0.8 `files/fake` tree, Zapret2UI, and the Flowseal `bin/` directory. Until that file exists, the Orchestrator uses the built-in strategies and the old video-CDN fake. If the downloaded list changes, saved learning is cleared and a running Orchestrator is restarted.
+**Update strategies** runs `orch-strategies-fetch.sh`. It downloads the Flowseal 2.0.0-rc3 bats (ALT, ALT4, ALT5, ALT11, ALT13, ALT14, FAKE TLS AUTO) and does not include the Zapret2 UI circular preset. A line is kept only when `dvtws2` already implements that function (`fake`, `multisplit`, `udplen`, `pktmod`, and the other stock verbs). Windows-only Lua such as `wssize_compensate` and `quic_upgrade` is dropped, and a profile that uses one of those is dropped with it. Blob files come from the zapret2 v1.0.8 `files/fake` tree, Zapret2UI, and the Flowseal `bin/` directory. Until that file exists, the Orchestrator uses the built-in strategies and the old video-CDN fake. If the downloaded list changes, saved learning is cleared and a running Orchestrator is restarted.
 
 **Traffic filtering** applies to legacy and custom profiles. Flowseal, the Zapret2 preset, and the Orchestrator ignore these checkboxes and divert a wider port range themselves:
 
@@ -52,9 +55,9 @@ Host lists that `dvtws2` reads, edited under **Lists**. An empty file matches ev
 | List | Role |
 |------|------|
 | Exclusions | Names Zapret does not touch. A name covers its subdomains. Can be replaced from a downloaded list (manual, daily, or weekly). Names you add are appended again after a download. |
-| My names | Take the YouTube strategy in Flowseal and preset profiles. Also included when a legacy profile is limited to YouTube or Discord. The Orchestrator learns these names on the rotating strategy, including when the same name is in Exclusions or Video CDN. |
+| My names | Take the YouTube strategy in Flowseal and preset profiles. Also included when a legacy profile is limited to YouTube or Discord. The Orchestrator learns these names by default, including when the same name is in Exclusions or Video CDN. The list page can pin a Flowseal strategy or window restore instead. |
 | Google | YouTube and Google names for the YouTube part of Flowseal and the preset. |
-| Video CDN | YouTube WS in the Orchestrator, before the rotating strategy. Without a downloaded list this is a google fake plus a split. An empty list is not installed. |
+| Video CDN | Window restore in the Orchestrator, before the rotating strategy: the SYN advertises a tiny window, then `wssize_fixer` puts the real window back so the download is not stuck slow. The list page can pin a Flowseal strategy or return the names to rotation. An empty list is not installed. |
 | Discord | Discord names. Voice and video use UDP ports and do not depend on this list. |
 
 ### Steer
@@ -65,7 +68,7 @@ Resolves the lists you pick (My names, Google, Video CDN, Discord) and sends tho
 
 ### Learned
 
-Only the Orchestrator profile writes this list. Each site or IP address keeps one strategy per channel (HTTP, HTTPS, QUIC, Discord voice) in `/usr/local/etc/zapret2/state/learned.txt`. The file survives a restart. **Clear learning** forgets every entry and restarts Zapret2, so the next connection starts from the first strategy again.
+Only the Orchestrator profile writes this list. Each site or IP address keeps one strategy per channel (HTTP, HTTPS, QUIC, Discord voice) in `/usr/local/etc/zapret2/state/learned.txt`. The file survives a restart. **Clear learning** forgets every entry and restarts Zapret2. A new site starts at position 1 until something has been saved, then at the strategy saved for the most sites in that channel. A tie uses the lower number. The Order page marks that row best.
 
 pfSense diverts outbound packets only, so the router never sees the server reply. With strict detection on (the default), a connection counts toward a lock when:
 
@@ -77,6 +80,10 @@ The rewrite strategies still run only on the HTTP request, TLS ClientHello, or Q
 A retransmitted request counts as a failure. So does a client reset while the reply has not arrived. Three such failures within a minute switch to the next strategy. A strategy that was already saved is forgotten after three failures and tried again from the next one. With strict detection off, a connection that has not failed yet counts immediately. An encrypted block page can still look like a success, because the page body is not readable.
 
 Lines are in the log (`zapret2-learn`). After a restart the first one is `started, N saved strategies, … outbound detectors`. A site that is still being tried logs `pass`; a site that was stored logs `saved`.
+
+### Order
+
+**Order** lists the HTTPS, HTTP, QUIC, and Discord voice strategies the Orchestrator rotates. With nothing saved, HTTPS starts with the Flowseal profiles named Domain TLS, and every channel then puts a fake ClientHello plus a split first, then other handshake changes, then a bare resend. Move a row and save to keep a different order. The identity of a strategy is its text, not its number, so a later **Update strategies** keeps a strategy you moved and appends a new one at the end. Saving a new order moves each learned site onto the same strategy under its new number and restarts Zapret2. **Reset to default** clears the saved order for the channel you are looking at. The row marked best is the strategy a new site tries first. Video CDN is not in this list.
 
 ### Diagnose
 
@@ -157,7 +164,7 @@ See [INSTALL.md](INSTALL.md) for requirements, what gets copied, and how to chec
 | Tag `v1.3.0` | Release `v1.3.0`, package version `1.3.0` |
 | Manual run | Prerelease `ci-0.0.<run>` |
 
-Each release contains `freebsd14`, `freebsd15`, and `freebsd16` packages, the source tarball with the bundled zapret2 v1.0.8 backend, and `SHA256SUMS`. A hyphen in the tag becomes a dot in the package version (`v1.3.0-rc1` → `1.3.0.rc1`).
+Each release contains `freebsd14`, `freebsd15`, and `freebsd16` packages, the source tarball with the bundled zapret2 v1.0.9 backend, and `SHA256SUMS`. A hyphen in the tag becomes a dot in the package version (`v1.3.0-rc1` → `1.3.0.rc1`).
 
 `make release VERSION=1.3.0` builds the same files locally into `dist/`.
 
@@ -165,7 +172,7 @@ Each release contains `freebsd14`, `freebsd15`, and `freebsd16` packages, the so
 
 | Target | Description |
 |--------|-------------|
-| `make install HOST=root@<ip>` | Full install: zapret2 v1.0.8 tarball + plugin. Replaces `dvtws2` when the installed engine is older |
+| `make install HOST=root@<ip>` | Full install: zapret2 v1.0.9 tarball + plugin. Replaces `dvtws2` when the installed engine is older |
 | `make update HOST=root@<ip>` | Plugin files only (no backend re-download) |
 | `make uninstall HOST=root@<ip>` | Remove the plugin, keep the backend |
 | `make uninstall HOST=root@<ip> UNINSTALL_ARGS=--remove-backend` | Remove the plugin and the backend |

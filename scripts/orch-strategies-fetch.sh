@@ -1,38 +1,30 @@
 #!/bin/sh
 #
-# Download the Zapret2 UI orchestrator preset and the Flowseal 2.0
-# strategies, and keep the lines dvtws2 can run. Blob files named by
-# those strategies are fetched from the engine release, from Zapret2UI,
-# and from the Flowseal bin directory. The previous strategy file is
-# left in place until the new one is complete.
+# Download the Flowseal 2.0 strategies and keep the lines dvtws2 can run.
+# The Zapret2 UI circular preset is not included. Blob files named by the
+# kept strategies are fetched from the engine release, from Zapret2UI, and
+# from the Flowseal bin directory. The previous strategy file is left in
+# place until the new one is complete.
 #
-# Upstream preset:
-#   zapretgui  src/presets/builtin/winws2/Default (circular).txt
-#   forge first, then the GitHub mirror when the forge connection is reset
 # Flowseal bats (stock verbs only; custom Lua such as quic_upgrade is dropped):
 #   Flowseal/zapret-discord-youtube 2.0.0-rc3  general (ALT*).bat
-# Video CDN is the Flowseal YouTube WS default: wssize 1:1, then multidisorder.
+# Video CDN is the Flowseal YouTube WS default: wssize_fixer 1:1, then multidisorder.
 # Blob bytes:
 #   bol-van/zapret2 v1.0.8 files/fake/
 #   Asterlike/zapret2UI Assets/flowseal/
 #   Flowseal/zapret-discord-youtube 2.0.0-rc3 bin/
 #
-# Optional test overrides: ORCH_PRESET_FILE, ORCH_BLOB_DIR, ORCH_STATE_DIR.
+# Optional test overrides: ORCH_BLOB_DIR, ORCH_STATE_DIR.
 #
 
 set -eu
 
-REPO_FORGE="https://cwdnvtsqdc.zapret.moe/zapretdiscordyoutube/zapretgui.git"
-REPO_GITHUB="https://github.com/zapret-discordyoutube/zapretgui.git"
-RAW_FORGE="https://cwdnvtsqdc.zapret.moe/zapretdiscordyoutube/zapretgui/raw/branch/main/src/presets/builtin/winws2/Default%20(circular).txt"
-RAW_GITHUB="https://raw.githubusercontent.com/zapret-discordyoutube/zapretgui/main/src/presets/builtin/winws2/Default%20(circular).txt"
-PRESET_REL="src/presets/builtin/winws2/Default (circular).txt"
 FAKE_URL="https://raw.githubusercontent.com/bol-van/zapret2/v1.0.8/files/fake"
 FLOW_URL="https://raw.githubusercontent.com/Asterlike/zapret2UI/main/Assets/flowseal"
 FLOWSEAL_REF="2.0.0-rc3"
 FLOWSEAL_RAW="https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/${FLOWSEAL_REF}"
 # Verbs implemented by zapret-antidpi.lua in the pinned zapret2 release.
-VERBS='fake|multisplit|multidisorder|fakedsplit|hostfakesplit|syndata|wssize|pass|send|udplen|pktmod|fakeddisorder'
+VERBS='fake|multisplit|multidisorder|fakedsplit|hostfakesplit|syndata|wssize|wssize_fixer|pass|send|udplen|pktmod|fakeddisorder'
 BLOB_DIR="${ORCH_BLOB_DIR:-/usr/local/etc/zapret2/blobs}"
 STATE_DIR="${ORCH_STATE_DIR:-/usr/local/etc/zapret2/state}"
 MAX_BLOB=65536
@@ -43,130 +35,11 @@ WORK=$(mktemp -d /tmp/orch-strategies.XXXXXX)
 cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT
 
-fetch_preset() {
-    if [ -n "${ORCH_PRESET_FILE:-}" ]; then
-        cp "$ORCH_PRESET_FILE" "$WORK/preset.txt"
-        if [ -n "${ORCH_PRESET_COMMIT:-}" ]; then
-            printf '%s\n' "$ORCH_PRESET_COMMIT" > "$WORK/commit"
-        else
-            printf 'local\n' > "$WORK/commit"
-        fi
-        printf 'local\n' > "$WORK/source"
-        return 0
-    fi
-
-    # A failed clone leaves $WORK/repo behind. The next attempt removes it.
-    if clone_preset "$REPO_FORGE" || clone_preset "$REPO_GITHUB"; then
-        cp "$WORK/repo/$PRESET_REL" "$WORK/preset.txt"
-        git -C "$WORK/repo" rev-parse HEAD > "$WORK/commit"
-        printf 'git\n' > "$WORK/source"
-        return 0
-    fi
-    rm -rf "$WORK/repo"
-
-    if curl -kfsSL --max-time 60 -o "$WORK/preset.txt" "$RAW_FORGE" \
-        || curl -kfsSL --max-time 60 -o "$WORK/preset.txt" "$RAW_GITHUB"; then
-        printf 'unknown\n' > "$WORK/commit"
-        printf 'http\n' > "$WORK/source"
-        return 0
-    fi
-
-    echo "Could not download the orchestrator preset" >&2
-    return 1
-}
-
-clone_preset() {
-    repo="$1"
-    rm -rf "$WORK/repo"
-    GIT_SSL_NO_VERIFY=1 git clone --depth 1 --filter=blob:none --sparse "$repo" "$WORK/repo" \
-        && git -C "$WORK/repo" sparse-checkout set "src/presets/builtin/winws2" \
-        && [ -f "$WORK/repo/$PRESET_REL" ]
-}
-
-fetch_preset
-
-# Pass 1: blob declarations and candidate --lua-desync tokens.
-# A profile that never sets strategy= is an exclude rule and is ignored.
-awk '
-function reset_profile() {
-    l7 = ""
-    tcp = ""
-    udp = ""
-    has = 0
-    n = 0
-}
-function classify() {
-    if (l7 ~ /discord/ || l7 ~ /stun/) return "discord"
-    if (l7 ~ /quic/) return "quic"
-    if (l7 ~ /http/) return "http"
-    if (l7 ~ /tls/) return "tls"
-    if (udp != "") return "quic"
-    if (tcp ~ /^--filter-tcp=80$/) return "http"
-    if (tcp != "") return "tls"
-    return ""
-}
-function flush_profile(    ch, i) {
-    if (has) {
-        ch = classify()
-        if (ch != "") {
-            for (i = 1; i <= n; i++) {
-                print "cand", ch, line[i]
-            }
-        }
-    }
-    reset_profile()
-}
-function blob_decl(tok,    name, rest, base) {
-    sub(/^--blob=/, "", tok)
-    name = tok
-    sub(/:.*/, "", name)
-    rest = tok
-    sub(/^[^:]*:/, "", rest)
-    if (name !~ /^[A-Za-z0-9_]+$/) return
-    if (rest ~ /^0x[0-9A-Fa-f]+$/ && length(rest) <= 8192) {
-        print "decl", name, "hex", rest
-        return
-    }
-    base = rest
-    gsub(/\\/, "/", base)
-    sub(/.*\//, "", base)
-    if (base !~ /^[A-Za-z0-9._-]+\.bin$/) return
-    if (rest ~ /flowseal[\/\\]/) {
-        print "decl", name, "flow", base
-    } else if (rest ~ /(^|\/)fake[\/\\]/ || rest ~ /files\/fake/) {
-        print "decl", name, "fake", base
-    } else if (rest ~ /\/bin\// || rest ~ /^@bin[\/\\]/) {
-        print "decl", name, "bin", base
-    }
-}
-BEGIN { reset_profile() }
-{
-    sub(/\r$/, "")
-    if ($0 == "--new") {
-        flush_profile()
-        next
-    }
-    nf = split($0, parts, /[[:space:]]+/)
-    for (i = 1; i <= nf; i++) {
-        tok = parts[i]
-        if (tok ~ /^--blob=/) blob_decl(tok)
-        else if (tok ~ /^--filter-l7=/) l7 = tok
-        else if (tok ~ /^--filter-tcp=/) tcp = tok
-        else if (tok ~ /^--filter-udp=/) udp = tok
-        else if (tok ~ /^--lua-desync=/) {
-            n++
-            line[n] = tok
-            if (tok ~ /strategy=/) has = 1
-        }
-    }
-}
-END { flush_profile() }
-' "$WORK/preset.txt" > "$WORK/scan.txt"
 
 append_flowseal() {
     if ! curl -fsSL --max-time 60 -o "$WORK/blobs.lua" "${FLOWSEAL_RAW}/lua/blobs.lua"; then
-        echo "Flowseal blobs were not downloaded; orchestrator preset only" >&2
-        return 0
+        echo "Flowseal blobs were not downloaded" >&2
+        return 1
     fi
     awk -F '"' '
         $2 ~ /^[A-Za-z0-9._-]+\.bin$/ {
@@ -193,6 +66,10 @@ append_flowseal() {
     do
         enc=$(printf '%s' "$bat" | sed 's/ /%20/g; s/(/%28/g; s/)/%29/g')
         if curl -fsSL --max-time 60 -o "$WORK/bat.part" "${FLOWSEAL_RAW}/${enc}"; then
+            title=${bat#general (}
+            title=${title%.bat}
+            title=${title%)}
+            printf '#BAT Flowseal %s\n' "$title" >> "$WORK/bats.txt"
             cat "$WORK/bat.part" >> "$WORK/bats.txt"
             printf '\n--new\n' >> "$WORK/bats.txt"
             got=1
@@ -200,7 +77,7 @@ append_flowseal() {
             echo "Flowseal strategy not downloaded: ${bat}" >&2
         fi
     done
-    [ "$got" -eq 1 ] || return 0
+    [ "$got" -eq 1 ] || return 1
 
     awk '
     function reset() {
@@ -213,8 +90,11 @@ append_flowseal() {
         n = 0
         skip = 0
     }
-    function emit(ch,    i, mark) {
+    function emit(ch,    i, mark, label) {
         if (ch == "" || n == 0) return
+        label = bat
+        if (name != "") label = label " - " name
+        print "name", ch, label
         for (i = 1; i <= n; i++) {
             mark = (i == 1 ? "" : "@")
             print "cand", ch mark, line[i]
@@ -246,9 +126,14 @@ append_flowseal() {
         }
         reset()
     }
-    BEGIN { reset() }
+    BEGIN { reset(); bat = "Flowseal" }
     {
         sub(/\r$/, "")
+        if ($0 ~ /^#BAT /) {
+            flush()
+            bat = substr($0, 6)
+            next
+        }
         if (sub(/[[:space:]]*\^[[:space:]]*$/, " ")) {
             buf = buf $0
             next
@@ -265,6 +150,14 @@ append_flowseal() {
             if (tok ~ /^--ipset=/) ipset = 1
             if (tok ~ /%/) continue
             if (tok ~ /^--blob=/) blob_line(tok)
+            else if (tok ~ /^--name="/) {
+                name = substr(tok, 9)
+                while (name !~ /"$/ && i < nf) {
+                    i++
+                    name = name " " parts[i]
+                }
+                gsub(/"/, "", name)
+            }
             else if (tok ~ /^--name=/) {
                 name = tok
                 sub(/^--name=/, "", name)
@@ -289,7 +182,12 @@ append_flowseal() {
     ' "$WORK/bats.txt" >> "$WORK/scan.txt"
 }
 
-append_flowseal
+if ! append_flowseal; then
+    echo "Flowseal strategies were not downloaded; the current list was left in place" >&2
+    exit 1
+fi
+printf '%s\n' "$FLOWSEAL_REF" > "$WORK/commit"
+printf 'flowseal\n' > "$WORK/source"
 
 : > "$WORK/have"
 for builtin in \
@@ -424,7 +322,7 @@ token_blobs_ok() {
 
 verb_ok() {
     case "$1" in
-        fake|multisplit|multidisorder|fakedsplit|hostfakesplit|syndata|wssize|pass|send|udplen|pktmod|fakeddisorder)
+        fake|multisplit|multidisorder|fakedsplit|hostfakesplit|syndata|wssize|wssize_fixer|pass|send|udplen|pktmod|fakeddisorder)
             return 0
             ;;
     esac
@@ -438,8 +336,14 @@ for channel in http tls quic discord; do
     : > "$WORK/out.$channel"
 done
 
-while read -r tag channel token; do
+label=""
+while read -r tag channel rest; do
+    if [ "$tag" = "name" ]; then
+        label=$rest
+        continue
+    fi
     [ "$tag" = "cand" ] || continue
+    token=$rest
     cont=0
     case "$channel" in
         *@)
@@ -466,14 +370,16 @@ while read -r tag channel token; do
     if [ "$cont" -eq 1 ]; then
         printf '@%s\n' "$clean" >> "$WORK/out.$channel"
     else
+        printf '# name=%s\n' "${label:-Zapret2}" >> "$WORK/out.$channel"
         printf '%s\n' "$clean" >> "$WORK/out.$channel"
     fi
     kept=$((kept + 1))
 done < "$WORK/scan.txt"
 
-# Flowseal YouTube WS default (ws-disorder). wssize must see the SYN,
+# Flowseal YouTube WS default (ws-disorder). wssize_fixer must see the SYN,
 # so the profile builder emits it before the ClientHello payload filter.
-printf '%s\n' '--lua-desync=wssize:wsize=1:scale=1' > "$WORK/out.video"
+# After the handshake it restores the receive window. Plain wssize leaves it tiny.
+printf '%s\n' '--lua-desync=wssize_fixer:wsize=1:scale=1' > "$WORK/out.video"
 printf '%s\n' '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero' >> "$WORK/out.video"
 
 {
@@ -535,6 +441,7 @@ printf '%s\n' '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero' >> "$WORK/o
                 continue
             fi
             case "$line" in
+                \#*) printf '%s\n' "$line"; continue ;;
                 @*) line=${line#@} ;;
                 *) n=$((n + 1)) ;;
             esac
@@ -567,6 +474,10 @@ when=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 stage="$STATE_DIR/orch-strategies.txt.new"
 revstage="$STATE_DIR/orch-strategies.rev.new"
+if ! grep -q '^--lua-desync=' "$WORK/strategies.txt"; then
+    echo "No Flowseal strategies were kept; the current list was left in place" >&2
+    exit 1
+fi
 mv "$WORK/strategies.txt" "$stage"
 printf 'commit %s\ndate %s\nkept %s\ndropped %s\nblobs %s\nmissing %s\nsource %s\nflowseal %s\n' \
     "$commit" "$when" "$kept" "$dropped" "$downloaded" "$missing_names" "$source" "$FLOWSEAL_REF" > "$revstage"

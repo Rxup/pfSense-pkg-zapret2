@@ -16,6 +16,10 @@
 -- Success is further ACK growth after the client has sent its request, or a
 -- large transfer. An outbound RST before that, or a retransmitted payload, is
 -- a failure. UDP still ignores the "many out, no in" false failure.
+-- A new host starts at the strategy number saved for the most hosts in
+-- that channel. A tie uses the lower number. circular() keeps a number
+-- that is already set and only falls back to strategy 1 when the record
+-- has none.
 
 local Z2_PATH = z2_learn_path or "/usr/local/etc/zapret2/state/learned.txt"
 local Z2_MAIN_LOG = "/var/log/zapret2.log"
@@ -363,6 +367,54 @@ local function z2_seed(desync)
 	return autostate[askey][hostkey].nstrategy
 end
 
+-- Most common saved strategy in this channel. Ties take the lower number.
+-- An empty channel starts at 1, which is the head of the configured order.
+local function z2_best(askey)
+	local hosts = z2_learned[askey]
+	if type(hosts) ~= "table" then
+		return 1
+	end
+	local counts = {}
+	for _, n in pairs(hosts) do
+		n = tonumber(n)
+		if n and n >= 1 and n <= 64 then
+			n = math.floor(n)
+			counts[n] = (counts[n] or 0) + 1
+		end
+	end
+	local best, bestc = nil, 0
+	for n, c in pairs(counts) do
+		if c > bestc or (c == bestc and (best == nil or n < best)) then
+			best, bestc = n, c
+		end
+	end
+	if not best or bestc < 1 then
+		return 1
+	end
+	return best
+end
+
+local function z2_prime(desync)
+	local askey, hostkey = z2_ids(desync)
+	if not z2_valid(askey, hostkey) then
+		return
+	end
+	if z2_learned[askey] and z2_learned[askey][hostkey] then
+		return
+	end
+	local hrec = z2_hrec(askey, hostkey)
+	if hrec and hrec.nstrategy then
+		return
+	end
+	local best = z2_best(askey)
+	if best <= 1 then
+		return
+	end
+	autostate = autostate or {}
+	autostate[askey] = autostate[askey] or {}
+	autostate[askey][hostkey] = { nstrategy = best }
+end
+
 local function z2_remember(askey, host, n)
 	n = tonumber(n)
 	if not z2_valid(askey, host) or not n or n < 1 or n > 64 then
@@ -552,6 +604,7 @@ if type(circular) == "function" then
 	circular = function(ctx, desync)
 		local askey, hostkey = z2_ids(desync)
 		pcall(z2_seed, desync)
+		pcall(z2_prime, desync)
 		local before_n = nil
 		if z2_valid(askey, hostkey) then
 			local hrec = z2_hrec(askey, hostkey)
