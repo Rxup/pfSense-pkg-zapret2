@@ -32,7 +32,7 @@ Tabs on **Services → Zapret2**: Settings, Lists, Steer, Learned, Order, Diagno
 |------|----------------|
 | Flowseal | Translations of [zapret-discord-youtube](https://github.com/flowseal/zapret-discord-youtube) onto `dvtws2`. Discord, YouTube/Google, other TLS, QUIC, and Discord voice each get their own strategy. These presets already carry the host lists. |
 | Zapret2 preset | YouTube and Google first, then everything else, plus a Discord/STUN profile. |
-| Orchestrator | Rotates strategies per site (`circular` on HTTP, TLS, QUIC, and Discord). A strategy is saved after several clean connections and forgotten after several failures. Each host list except Exclusions can pin one Flowseal strategy or the window-restore profile. Video CDN uses window restore by default: `wssize_fixer` on the SYN, then `multidisorder`. |
+| Orchestrator | Rotates strategies per site (`circular` on HTTP, TLS, QUIC, and Discord). A strategy is saved after several clean connections and forgotten after several failures. Each host list except Exclusions can pin one Flowseal strategy or the window-restore profile. Video CDN uses window restore by default: `wssize_fixer` on the SYN, then `multidisorder`. Names on no list follow **Other traffic**: the Orchestrator by default, one TLS strategy, or pass through. |
 | Legacy | One strategy for the whole divert (multisplit, fake TLS, multidisorder, window size, SYN data, TLS ClientHello clone). |
 | Custom | Arguments you type, passed through as printable text. |
 
@@ -59,6 +59,8 @@ Host lists that `dvtws2` reads, edited under **Lists**. An empty file matches ev
 | Google | YouTube and Google names for the YouTube part of Flowseal and the preset. |
 | Video CDN | Window restore in the Orchestrator, before the rotating strategy: the SYN advertises a tiny window, then `wssize_fixer` puts the real window back so the download is not stuck slow. The list page can pin a Flowseal strategy or return the names to rotation. An empty list is not installed. |
 | Discord | Discord names. Voice and video use UDP ports and do not depend on this list. |
+
+**Other traffic** is every name that is not on My names, Google, Video CDN, or Discord. The default is the Orchestrator, the same per-site rotation as before. A chosen profile pins TLS for those names and does not rotate them. **Passed through** leaves their TLS, HTTP, and QUIC alone. HTTP and QUIC keep rotating only while Orchestrator is selected. Discord voice keeps rotating either way. A list profile still wins for a name on that list. Until the name is known, the Orchestrator handles the connection, so a listed name is not caught by this setting.
 
 ### Steer
 
@@ -87,7 +89,7 @@ Lines are in the log (`zapret2-learn`). After a restart the first one is `starte
 
 ### Diagnose
 
-Enter a domain. The page names the strategy that profile will apply and the list that caused it, then requests `https://` that name from the firewall. The firewall's own traffic is diverted, so a timeout here is the same stall a LAN client sees. A name on **Video CDN** while the Orchestrator is selected does not rotate: TCP stays on the fixed YouTube strategy and a saved HTTPS strategy is ignored. Exclusions are passed through unchanged. The check takes about eight seconds.
+Enter a domain. The page names the strategy that profile will apply and the list that caused it, then requests `https://` that name from the firewall. The firewall's own traffic is diverted, so a timeout here is the same stall a LAN client sees. A name on **Video CDN** while the Orchestrator is selected does not rotate: TCP stays on the fixed YouTube strategy and a saved HTTPS strategy is ignored. A name on no list follows the **Other traffic** setting. Exclusions are passed through unchanged. The check takes about eight seconds.
 
 ### Log
 
@@ -134,11 +136,11 @@ amd64 only. Match the package to `pkg config ABI` on the router. `dvtws2` is the
 
 ## Quick start
 
-On the router, the FreeBSD 16 package from a release looks like this (`v1.3.0` is the tag):
+On the router, the FreeBSD 16 package from a release looks like this (`v1.5.1` is the tag):
 
 ```sh
-fetch https://github.com/Rxup/pfSense-pkg-zapret2/releases/download/v1.3.0/pfSense-pkg-zapret2-1.3.0-freebsd16.pkg
-pkg add ./pfSense-pkg-zapret2-1.3.0-freebsd16.pkg
+fetch https://github.com/Rxup/pfSense-pkg-zapret2/releases/download/v1.5.1/pfSense-pkg-zapret2-1.5.1-freebsd16.pkg
+pkg add ./pfSense-pkg-zapret2-1.5.1-freebsd16.pkg
 ```
 
 Use the `freebsd15` or `freebsd14` file when `pkg config ABI` says 15 or 14. `pkg add` installs `dvtws2`, both Services menu entries, and the boot scripts. Open **Services → Zapret2**, pick a profile (Flowseal "start here" is the usual first try), and click **Apply**.
@@ -161,12 +163,12 @@ See [INSTALL.md](INSTALL.md) for requirements, what gets copied, and how to chec
 
 | Trigger | Release |
 |---------|---------|
-| Tag `v1.3.0` | Release `v1.3.0`, package version `1.3.0` |
+| Tag `v1.5.1` | Release `v1.5.1`, package version `1.5.1` |
 | Manual run | Prerelease `ci-0.0.<run>` |
 
-Each release contains `freebsd14`, `freebsd15`, and `freebsd16` packages, the source tarball with the bundled zapret2 v1.0.9 backend, and `SHA256SUMS`. A hyphen in the tag becomes a dot in the package version (`v1.3.0-rc1` → `1.3.0.rc1`).
+Each release contains `freebsd14`, `freebsd15`, and `freebsd16` packages, the source tarball with the bundled zapret2 v1.0.9 backend, and `SHA256SUMS`. A hyphen in the tag becomes a dot in the package version (`v1.5.1-rc1` → `1.5.1.rc1`).
 
-`make release VERSION=1.3.0` builds the same files locally into `dist/`.
+`make release VERSION=1.5.1` builds the same files locally into `dist/`.
 
 ## Makefile targets
 
@@ -177,7 +179,7 @@ Each release contains `freebsd14`, `freebsd15`, and `freebsd16` packages, the so
 | `make uninstall HOST=root@<ip>` | Remove the plugin, keep the backend |
 | `make uninstall HOST=root@<ip> UNINSTALL_ARGS=--remove-backend` | Remove the plugin and the backend |
 | `make check` | PHP lint + shell syntax check |
-| `make release VERSION=1.3.0` | Build `dist/*.pkg`, the source tarball, and `SHA256SUMS` |
+| `make release VERSION=1.5.1` | Build `dist/*.pkg`, the source tarball, and `SHA256SUMS` |
 
 ## Project structure
 
