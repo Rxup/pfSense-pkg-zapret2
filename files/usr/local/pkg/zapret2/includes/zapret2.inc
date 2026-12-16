@@ -296,10 +296,20 @@ function zapret2_list_arg(string $flag, string $file): string
  */
 function zapret2_list_opt(string $flag, string $file): array
 {
-    if (zapret2_list_count($file) < 1) {
-        return [];
+    zapret2_list_import_keep();
+    $files = [$file];
+    $userFile = zapret2_list_user_file_for($file);
+    if ($userFile !== '') {
+        $files[] = $userFile;
     }
-    return [zapret2_list_arg($flag, $file)];
+    $args = [];
+    foreach ($files as $one) {
+        if (zapret2_list_count($one) < 1) {
+            continue;
+        }
+        $args[] = zapret2_list_arg($flag, $one);
+    }
+    return $args;
 }
 
 function zapret2_local_cidrs(): array
@@ -657,16 +667,17 @@ function zapret2_orchestrator_argv(): array
     $userSkip = zapret2_list_opt('--hostlist-exclude', 'list-user.txt')[0] ?? '';
     $listPins = zapret2_orch_list_pins($userSkip);
     $videoChoice = zapret2_list_profile_effective('video');
-    $videoHost = zapret2_list_opt('--hostlist', 'list-googlevideo.txt')[0] ?? '';
+    $videoHosts = zapret2_list_opt('--hostlist', 'list-googlevideo.txt');
     $excludeTcp = [];
     $excludeUdp = [];
     if ($excludeArgs !== []) {
         $excludeTcp = array_merge(['--filter-tcp=80,443-65535'], $excludeArgs, $userSkip === '' ? [] : [$userSkip], ['--lua-desync=pass']);
         $excludeUdp = array_merge(['--filter-udp=443-65535'], $excludeArgs, $userSkip === '' ? [] : [$userSkip], ['--lua-desync=pass']);
     }
-    $quicVideo = ($videoChoice === 'window' && $videoHost !== '')
+    $quicVideo = ($videoChoice === 'window' && $videoHosts !== [])
         ? array_merge(
-            ['--new', '--filter-udp=443-65535', '--filter-l7=quic', $videoHost],
+            ['--new', '--filter-udp=443-65535', '--filter-l7=quic'],
+            $videoHosts,
             $userSkip === '' ? [] : [$userSkip],
             ['--payload=quic_initial', '--lua-desync=fake:blob=quic_google:repeats=11']
         )
@@ -679,6 +690,71 @@ function zapret2_orchestrator_argv(): array
             . ':success_detector=z2_success_detector:failure_detector=z2_failure_detector'
             . ':key=' . $key;
     };
+    // Other traffic is every name that is not on My names, Google, Video CDN, or Discord.
+    // rotate keeps today's catch-all. A preset or pass is a profile with hostlist-exclude,
+    // so it matches only after the name is known and is not on those lists. The nameless
+    // catch-all stays circular: a hostlist profile skips the first packet, and that packet
+    // has to be desynced or DPI sees the ClientHello before a list profile can take over.
+    // When every list is empty, other traffic is the whole divert, so it replaces the catch-all.
+    $otherChoice = zapret2_list_profile_effective('other');
+    $otherExcludes = $otherChoice === 'rotate' ? [] : zapret2_orch_listed_excludes();
+    $otherCoversAll = $otherChoice !== 'rotate' && $otherExcludes === [];
+    $otherHttp = [];
+    $httpSkip = $skipExclude;
+    $httpTail = [
+        '--out-range=-s34228',
+        $circular('http'),
+        '--out-range=-d10', '--payload=http_req',
+    ];
+    $httpChannel = zapret2_orch_channel('http');
+    $otherTls = [];
+    $tlsCircular = [
+        '--new',
+        '--filter-tcp=443-65535', '--filter-l7=tls',
+        '--out-range=-s34228',
+        $circular('tls'),
+        '--out-range=-d10', '--payload=tls_client_hello',
+    ];
+    $tlsChannel = zapret2_orch_channel('tls');
+    $otherQuic = [];
+    $quicCircular = [
+        '--new',
+        '--filter-udp=443-65535', '--filter-l7=quic',
+        '--out-range=-n32',
+        $circular('quic'),
+        '--payload=quic_initial',
+    ];
+    $quicChannel = zapret2_orch_channel('quic');
+    if ($otherChoice !== 'rotate') {
+        $otherTlsProfile = zapret2_orch_other_tls_argv($otherChoice, $otherExcludes);
+        if ($otherTlsProfile === []) {
+            $otherChoice = 'rotate';
+        } elseif ($otherCoversAll) {
+            $httpSkip = [];
+            $httpTail = ['--lua-desync=pass'];
+            $httpChannel = [];
+            $tlsCircular = array_merge(['--new'], $otherTlsProfile);
+            $tlsChannel = [];
+            $quicCircular = [
+                '--new',
+                '--filter-udp=443-65535', '--filter-l7=quic',
+                '--lua-desync=pass',
+            ];
+            $quicChannel = [];
+        } else {
+            $otherHttp = array_merge(
+                ['--filter-tcp=80', '--filter-l7=http'],
+                $otherExcludes,
+                ['--lua-desync=pass', '--new']
+            );
+            $otherTls = array_merge(['--new'], $otherTlsProfile);
+            $otherQuic = array_merge(
+                ['--new', '--filter-udp=443-65535', '--filter-l7=quic'],
+                $otherExcludes,
+                ['--lua-desync=pass']
+            );
+        }
+    }
 
     return array_merge(
         zapret2_flowseal_globals(),
@@ -695,43 +771,30 @@ function zapret2_orchestrator_argv(): array
         // An empty Exclusions file is omitted: dvtws2 would pass every name.
         ],
         $excludeTcp === [] ? [] : array_merge($excludeTcp, ['--new'], $excludeUdp, ['--new']),
+        $otherHttp,
         [
         // HTTP. circular watches the stream; only the strategies stay on http_req.
         '--filter-tcp=80', '--filter-l7=http',
         ],
-        $skipExclude,
-        [
-        '--out-range=-s34228',
-        $circular('http'),
-        '--out-range=-d10', '--payload=http_req',
-        ],
-        zapret2_orch_channel('http'),
+        $httpSkip,
+        $httpTail,
+        $httpChannel,
         // Pinned lists (My names, Google, Video CDN, Discord). Each one is
         // skipped when that list is set to rotate or is empty. My names are
         // excluded from the other pins. Exclusions already passed above.
         $listPins,
-        [
-        '--new',
-        // No hostlist here. A Chrome ClientHello is larger than one packet, and the
-        // name is only known at the end. A hostlist filter lets the first packet
-        // out untouched, so DPI sees googlevideo before any strategy runs.
-        // circular keeps a wide out-range so ACK growth after the hello can lock;
+        $otherTls,
+        $tlsCircular,
+        // No hostlist on the circular profile. A Chrome ClientHello is larger than
+        // one packet, and the name is only known at the end. A hostlist filter lets
+        // the first packet out untouched, so DPI sees googlevideo before any strategy
+        // runs. circular keeps a wide out-range so ACK growth after the hello can lock;
         // strategies below still only rewrite tls_client_hello.
-        '--filter-tcp=443-65535', '--filter-l7=tls',
-        '--out-range=-s34228',
-        $circular('tls'),
-        '--out-range=-d10', '--payload=tls_client_hello',
-        ],
-        zapret2_orch_channel('tls'),
+        $tlsChannel,
         $quicVideo,
-        [
-        '--new',
-        '--filter-udp=443-65535', '--filter-l7=quic',
-        '--out-range=-n32',
-        $circular('quic'),
-        '--payload=quic_initial',
-        ],
-        zapret2_orch_channel('quic'),
+        $otherQuic,
+        $quicCircular,
+        $quicChannel,
         [
         '--new',
         '--filter-udp=19294-19344,50000-65535', '--filter-l7=discord,stun',
@@ -742,7 +805,7 @@ function zapret2_orchestrator_argv(): array
     );
 }
 
-function zapret2_orch_window_argv(string $hostlist, string $userSkip): array
+function zapret2_orch_window_argv(array $hostlists, string $userSkip): array
 {
     // The SYN must be visible, so this profile has no filter-l7. wssize_fixer
     // advertises a tiny window, then restores the client's real window after
@@ -757,7 +820,7 @@ function zapret2_orch_window_argv(string $hostlist, string $userSkip): array
     if ($hello === []) {
         $hello[] = '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero';
     }
-    $argv = ['--filter-tcp=443-65535', $hostlist];
+    $argv = array_merge(['--filter-tcp=443-65535'], $hostlists);
     if ($userSkip !== '') {
         $argv[] = $userSkip;
     }
@@ -790,9 +853,9 @@ function zapret2_orch_tls_strategy_lines(string $id): array
     return [];
 }
 
-function zapret2_orch_pinned_tls_argv(string $hostlist, string $userSkip, array $lines): array
+function zapret2_orch_pinned_tls_argv(array $hostlists, string $userSkip, array $lines): array
 {
-    $argv = ['--filter-tcp=443-65535', '--filter-l7=tls', $hostlist];
+    $argv = array_merge(['--filter-tcp=443-65535', '--filter-l7=tls'], $hostlists);
     if ($userSkip !== '') {
         $argv[] = $userSkip;
     }
@@ -813,23 +876,71 @@ function zapret2_orch_list_pins(string $userSkip): array
             continue;
         }
         $file = zapret2_list_catalog()[$id]['file'] ?? '';
-        $host = $file === '' ? '' : (zapret2_list_opt('--hostlist', $file)[0] ?? '');
-        if ($host === '') {
+        $hostArgs = $file === '' ? [] : zapret2_list_opt('--hostlist', $file);
+        if ($hostArgs === []) {
             continue;
         }
         $skip = $id === 'user' ? '' : $userSkip;
         if ($choice === 'window') {
-            $block = zapret2_orch_window_argv($host, $skip);
+            $block = zapret2_orch_window_argv($hostArgs, $skip);
         } else {
             $lines = zapret2_orch_tls_strategy_lines($choice);
             if ($lines === []) {
                 continue;
             }
-            $block = zapret2_orch_pinned_tls_argv($host, $skip, $lines);
+            $block = zapret2_orch_pinned_tls_argv($hostArgs, $skip, $lines);
         }
         $pins = array_merge($pins, ['--new'], $block);
     }
     return $pins;
+}
+
+/**
+ * Exclude every named list, including the user overlay files. An empty file is
+ * omitted: dvtws2 would treat it as every name and this profile would match nothing.
+ *
+ * @return array<int, string>
+ */
+function zapret2_orch_listed_excludes(): array
+{
+    $args = [];
+    foreach (zapret2_list_profile_ids() as $id) {
+        $file = zapret2_list_catalog()[$id]['file'] ?? '';
+        if ($file === '') {
+            continue;
+        }
+        $args = array_merge($args, zapret2_list_opt('--hostlist-exclude', $file));
+    }
+    return $args;
+}
+
+/**
+ * TLS for names that are not on a list. $excludes empty means there is no list
+ * to protect, so the profile has no hostlist and becomes the catch-all.
+ *
+ * @param array<int, string> $excludes
+ * @return array<int, string>
+ */
+function zapret2_orch_other_tls_argv(string $choice, array $excludes): array
+{
+    if ($choice === 'pass') {
+        return array_merge(
+            ['--filter-tcp=443-65535', '--filter-l7=tls'],
+            $excludes,
+            ['--lua-desync=pass']
+        );
+    }
+    $lines = zapret2_orch_tls_strategy_lines($choice);
+    if ($lines === []) {
+        return [];
+    }
+    $argv = array_merge(['--filter-tcp=443-65535', '--filter-l7=tls'], $excludes);
+    $argv[] = '--out-range=-d10';
+    $argv[] = '--payload=tls_client_hello';
+    foreach ($lines as $line) {
+        $argv[] = $line;
+    }
+    return $argv;
 }
 
 function zapret2_orch_builtin_strategies(): array
@@ -3527,10 +3638,11 @@ function zapret2_list_catalog(): array
 {
     return [
         'exclude' => [
-            'file'   => 'list-exclude.txt',
-            'title'  => 'Exclusions',
-            'help'   => 'Zapret does not touch these names. A name covers its subdomains, so sber.ru also covers online.sber.ru.',
-            'update' => true,
+            'file'      => 'list-exclude.txt',
+            'user_file' => 'list-exclude-user.txt',
+            'title'     => 'Exclusions',
+            'help'      => 'Zapret does not touch these names. A name covers its subdomains, so sber.ru also covers online.sber.ru.',
+            'update'    => true,
         ],
         'user' => [
             'file'   => 'list-user.txt',
@@ -3539,29 +3651,57 @@ function zapret2_list_catalog(): array
             'update' => false,
         ],
         'google' => [
-            'file'   => 'list-google.txt',
-            'title'  => 'Google',
-            'help'   => 'YouTube and Google names. The YouTube part of a Flowseal or preset profile matches this list. The Orchestrator learns them by default. Choose a profile below to pin this list.',
-            'update' => false,
+            'file'      => 'list-google.txt',
+            'user_file' => 'list-google-user.txt',
+            'title'     => 'Google',
+            'help'      => 'YouTube and Google names. The YouTube part of a Flowseal or preset profile matches this list. The Orchestrator learns them by default. Choose a profile below to pin this list.',
+            'update'    => false,
         ],
         'video' => [
-            'file'   => 'list-googlevideo.txt',
-            'title'  => 'Video CDN',
-            'help'   => 'By default the Orchestrator restores the TCP window on these names, then splits the ClientHello. The tiny SYN window is what gets past DPI. wssize_fixer puts the real window back so the video is not stuck slow. An empty list is not installed. A name that is also in My names follows the My names profile.',
-            'update' => false,
+            'file'      => 'list-googlevideo.txt',
+            'user_file' => 'list-googlevideo-user.txt',
+            'title'     => 'Video CDN',
+            'help'      => 'By default the Orchestrator restores the TCP window on these names, then splits the ClientHello. The tiny SYN window is what gets past DPI. wssize_fixer puts the real window back so the video is not stuck slow. An empty list is not installed. A name that is also in My names follows the My names profile.',
+            'update'    => false,
         ],
         'discord' => [
-            'file'   => 'list-discord.txt',
-            'title'  => 'Discord',
-            'help'   => 'Discord names. The Orchestrator learns TCP to these names by default. Voice still uses the rotating UDP strategies and does not follow this choice.',
-            'update' => false,
+            'file'      => 'list-discord.txt',
+            'user_file' => 'list-discord-user.txt',
+            'title'     => 'Discord',
+            'help'      => 'Discord names. The Orchestrator learns TCP to these names by default. Voice still uses the rotating UDP strategies and does not follow this choice.',
+            'update'    => false,
         ],
     ];
+}
+
+function zapret2_list_user_file(string $id): string
+{
+    return (string) (zapret2_list_catalog()[$id]['user_file'] ?? '');
+}
+
+function zapret2_list_user_file_for(string $file): string
+{
+    foreach (zapret2_list_catalog() as $item) {
+        if (($item['file'] ?? '') === $file) {
+            return (string) ($item['user_file'] ?? '');
+        }
+    }
+    return '';
+}
+
+function zapret2_list_file_ok(string $file): bool
+{
+    return (bool) preg_match('/^list-[a-z0-9]+(-[a-z0-9]+)*\.txt$/', $file);
 }
 
 function zapret2_list_profile_ids(): array
 {
     return ['user', 'google', 'video', 'discord'];
+}
+
+function zapret2_list_profile_keys(): array
+{
+    return array_merge(zapret2_list_profile_ids(), ['other']);
 }
 
 function zapret2_list_profile_defaults(): array
@@ -3571,6 +3711,7 @@ function zapret2_list_profile_defaults(): array
         'google'  => 'rotate',
         'video'   => 'window',
         'discord' => 'rotate',
+        'other'   => 'rotate',
     ];
 }
 
@@ -3581,6 +3722,8 @@ function zapret2_list_profiles(): array
     foreach (explode("\n", $raw) as $line) {
         $line = trim($line);
         if (preg_match('/^(user|google|video|discord)=(rotate|window|[0-9a-f]{12})$/', $line, $match)) {
+            $out[$match[1]] = $match[2];
+        } elseif (preg_match('/^(other)=(rotate|pass|[0-9a-f]{12})$/', $line, $match)) {
             $out[$match[1]] = $match[2];
         }
     }
@@ -3601,10 +3744,32 @@ function zapret2_list_profile_options(): array
     return $options;
 }
 
+function zapret2_list_other_options(): array
+{
+    $options = zapret2_list_profile_options();
+    unset($options['window']);
+    $options = ['rotate' => $options['rotate']] + ['pass' => gettext('Passed through')] + $options;
+    return $options;
+}
+
+function zapret2_list_profile_option_set(string $id): array
+{
+    return $id === 'other' ? zapret2_list_other_options() : zapret2_list_profile_options();
+}
+
 function zapret2_list_profile_effective(string $id): string
 {
     $defaults = zapret2_list_profile_defaults();
     $choice = zapret2_list_profiles()[$id] ?? ($defaults[$id] ?? 'rotate');
+    if ($id === 'other') {
+        if ($choice === 'rotate' || $choice === 'pass') {
+            return $choice;
+        }
+        if (zapret2_orch_tls_strategy_lines($choice) !== []) {
+            return $choice;
+        }
+        return 'rotate';
+    }
     if ($choice === 'rotate' || $choice === 'window') {
         return $choice;
     }
@@ -3618,7 +3783,7 @@ function zapret2_list_running_text(string $id): string
 {
     $profile = (string) (zapret2_get_config()['profile'] ?? 'default');
     $choice = zapret2_list_profile_effective($id);
-    $label = zapret2_list_profile_options()[$choice] ?? $choice;
+    $label = zapret2_list_profile_option_set($id)[$choice] ?? $choice;
     if ($profile !== 'fs_orch') {
         $active = zapret2_profile_labels()[$profile] ?? $profile;
         return sprintf(gettext('Active profile is %1$s. The Orchestrator would use %2$s.'), $active, $label);
@@ -3628,22 +3793,23 @@ function zapret2_list_running_text(string $id): string
 
 function zapret2_list_save_profile(string $id, string $choice): array
 {
-    if (!in_array($id, zapret2_list_profile_ids(), true)) {
+    if (!in_array($id, zapret2_list_profile_keys(), true)) {
         return zapret2_list_fail(gettext('This list has no profile.'));
     }
-    if (!isset(zapret2_list_profile_options()[$choice])) {
+    if (!isset(zapret2_list_profile_option_set($id)[$choice])) {
         return zapret2_list_fail(gettext('Unknown profile.'));
     }
     $map = zapret2_list_profiles();
     $map[$id] = $choice;
     $lines = [];
-    foreach (zapret2_list_profile_ids() as $key) {
-        $lines[] = $key . '=' . ($map[$key] ?? 'rotate');
+    $defaults = zapret2_list_profile_defaults();
+    foreach (zapret2_list_profile_keys() as $key) {
+        $lines[] = $key . '=' . ($map[$key] ?? $defaults[$key] ?? 'rotate');
     }
     $cfg = zapret2_get_config();
     $cfg['list_profile'] = implode("\n", $lines);
     zapret2_save_config($cfg);
-    return zapret2_list_done(gettext('Profile saved.'), zapret2_list_reload());
+    return zapret2_list_done(gettext('Profile saved.'), zapret2_list_reload(true));
 }
 
 function zapret2_list_token(string $raw): string
@@ -3767,7 +3933,7 @@ function zapret2_list_read(string $id): string
 function zapret2_list_domains_in(string $file): array
 {
     $path = ZAPRET2_LIST_DIR . '/' . $file;
-    if (!preg_match('/^list-[a-z0-9]+\.txt$/', $file) || !is_file($path)) {
+    if (!zapret2_list_file_ok($file) || !is_file($path)) {
         return [];
     }
     return zapret2_list_parse((string) file_get_contents($path))['domains'];
@@ -3816,15 +3982,27 @@ function zapret2_list_find(array $domains, string $query): array
     return ['valid' => true, 'exact' => '', 'parent' => $parent];
 }
 
-function zapret2_list_store(string $id, array $lines): bool
+function zapret2_list_read_file(string $file): string
 {
-    $path = zapret2_list_path($id);
-    if ($path === '') {
+    if (!zapret2_list_file_ok($file)) {
+        return '';
+    }
+    $path = ZAPRET2_LIST_DIR . '/' . $file;
+    if (!is_file($path)) {
+        return '';
+    }
+    return (string) file_get_contents($path);
+}
+
+function zapret2_list_store_file(string $file, array $lines): bool
+{
+    if (!zapret2_list_file_ok($file)) {
         return false;
     }
     if (!is_dir(ZAPRET2_LIST_DIR) && !mkdir(ZAPRET2_LIST_DIR, 0755, true)) {
         return false;
     }
+    $path = ZAPRET2_LIST_DIR . '/' . $file;
     $text = implode("\n", $lines);
     if ($text === '' || !str_ends_with($text, "\n")) {
         $text .= "\n";
@@ -3837,6 +4015,52 @@ function zapret2_list_store(string $id, array $lines): bool
     return rename($tmp, $path);
 }
 
+function zapret2_list_store(string $id, array $lines): bool
+{
+    $file = zapret2_list_catalog()[$id]['file'] ?? '';
+    return $file !== '' && zapret2_list_store_file($file, $lines);
+}
+
+/**
+ * Older builds kept hand-added exclusions in list-exclude.keep and merged
+ * them back into the downloaded file. Move that set into list-exclude-user.txt
+ * once, which a download does not replace.
+ */
+function zapret2_list_import_keep(): void
+{
+    static $done = false;
+    if ($done) {
+        return;
+    }
+    $done = true;
+    if (!is_file(ZAPRET2_LIST_KEEP)) {
+        return;
+    }
+    $file = zapret2_list_user_file('exclude');
+    if ($file === '') {
+        return;
+    }
+    $keep = zapret2_list_keep_read();
+    $current = zapret2_list_parse(zapret2_list_read_file($file));
+    $seen = array_fill_keys($current['domains'], true);
+    $lines = $current['lines'];
+    foreach ($keep as $domain) {
+        if (isset($seen[$domain])) {
+            continue;
+        }
+        $seen[$domain] = true;
+        $lines[] = $domain;
+    }
+    if (!zapret2_list_store_file($file, $lines)) {
+        $done = false;
+        return;
+    }
+    @unlink(ZAPRET2_LIST_KEEP);
+    if ($keep !== []) {
+        zapret2_log('lists: moved ' . count($keep) . ' kept names to ' . $file);
+    }
+}
+
 function zapret2_list_keep_read(): array
 {
     if (!is_file(ZAPRET2_LIST_KEEP)) {
@@ -3845,27 +4069,69 @@ function zapret2_list_keep_read(): array
     return zapret2_list_parse((string) file_get_contents(ZAPRET2_LIST_KEEP))['domains'];
 }
 
-function zapret2_list_keep_write(array $domains): void
+function zapret2_running_cmdline(): string
 {
-    $dir = dirname(ZAPRET2_LIST_KEEP);
-    if (!is_dir($dir)) {
-        mkdir($dir, 0755, true);
+    static $cached = null;
+    if (is_string($cached)) {
+        return $cached;
     }
-    $text = $domains === [] ? '' : implode("\n", $domains) . "\n";
-    file_put_contents(ZAPRET2_LIST_KEEP, $text);
-    chmod(ZAPRET2_LIST_KEEP, 0644);
+    $cached = '';
+    if (!zapret2_is_running()) {
+        return $cached;
+    }
+    $pid = (int) trim((string) @file_get_contents(ZAPRET2_PID_FILE));
+    if ($pid <= 0) {
+        return $cached;
+    }
+    $out = [];
+    $code = 0;
+    exec('/usr/bin/procstat -c ' . $pid . ' 2>/dev/null', $out, $code);
+    if ($code !== 0 || $out === []) {
+        $out = [];
+        exec('/bin/ps -ww -p ' . $pid . ' -o args=', $out, $code);
+    }
+    $cached = implode("\n", $out);
+    return $cached;
 }
 
-function zapret2_list_reload(): array
+/**
+ * Restart only when this file must be added to or removed from the command
+ * line. A file the profile does not use, and a file dvtws2 already has open,
+ * are left for the process to re-read.
+ */
+function zapret2_list_needs_process_restart(string $file): bool
+{
+    if ($file === '' || !zapret2_is_running()) {
+        return false;
+    }
+    $needle = ZAPRET2_LIST_DIR . '/' . $file;
+    $wanted = str_contains(zapret2_build_command(), $needle);
+    $open = str_contains(zapret2_running_cmdline(), $needle);
+    return $wanted !== $open;
+}
+
+/**
+ * dvtws2 re-reads a hostlist it already has open. $restart is only for a
+ * command-line change: the file crossed empty, or the list profile changed.
+ *
+ * @return array{ok:bool,restarted:bool,hot:bool}
+ */
+function zapret2_list_reload(bool $restart): array
 {
     if (!zapret2_is_running()) {
-        return ['ok' => true, 'restarted' => false];
+        return ['ok' => true, 'restarted' => false, 'hot' => false];
     }
-    return ['ok' => zapret2_restart(), 'restarted' => true];
+    if (!$restart) {
+        return ['ok' => true, 'restarted' => false, 'hot' => true];
+    }
+    return ['ok' => zapret2_restart(), 'restarted' => true, 'hot' => false];
 }
 
 function zapret2_list_reload_note(array $reload): string
 {
+    if (!empty($reload['hot'])) {
+        return gettext('Zapret2 loads this list itself.');
+    }
     if (!$reload['restarted']) {
         return gettext('Zapret2 is stopped, so this applies on the next start.');
     }
@@ -3895,6 +4161,7 @@ function zapret2_list_done(string $message, array $reload): array
 
 function zapret2_list_save_text(string $id, string $raw): array
 {
+    zapret2_list_import_keep();
     if (!isset(zapret2_list_catalog()[$id])) {
         return zapret2_list_fail(gettext('Unknown list.'));
     }
@@ -3902,39 +4169,57 @@ function zapret2_list_save_text(string $id, string $raw): array
     if (count($parsed['domains']) > ZAPRET2_LIST_MAX) {
         return zapret2_list_fail(gettext('A list can hold at most 5000 names.'));
     }
-    $before = array_fill_keys(zapret2_list_parse(zapret2_list_read($id))['domains'], true);
     if (!zapret2_list_store($id, $parsed['lines'])) {
         return zapret2_list_fail(gettext('Could not write the list.'));
     }
-    if ($id === 'exclude') {
-        $keep = [];
-        $seen = [];
-        foreach (zapret2_list_keep_read() as $domain) {
-            if (in_array($domain, $parsed['domains'], true) && !isset($seen[$domain])) {
-                $keep[] = $domain;
-                $seen[$domain] = true;
-            }
-        }
-        foreach ($parsed['domains'] as $domain) {
-            if (!isset($before[$domain]) && !isset($seen[$domain])) {
-                $keep[] = $domain;
-                $seen[$domain] = true;
-            }
-        }
-        zapret2_list_keep_write($keep);
-    }
+    $file = (string) zapret2_list_catalog()[$id]['file'];
     zapret2_log('lists: saved ' . $id . ' (' . count($parsed['domains']) . ' names)');
     $skip = $parsed['skipped'] > 0
         ? ' ' . sprintf(gettext('%d lines were not names and were dropped.'), $parsed['skipped'])
         : '';
     return zapret2_list_done(
         sprintf(gettext('Saved %d names.'), count($parsed['domains'])) . $skip,
-        zapret2_list_reload()
+        zapret2_list_reload(zapret2_list_attach_restart($id, $file))
     );
+}
+
+function zapret2_list_save_user(string $id, string $raw): array
+{
+    zapret2_list_import_keep();
+    $file = zapret2_list_user_file($id);
+    if ($file === '' || !isset(zapret2_list_catalog()[$id])) {
+        return zapret2_list_fail(gettext('This list has no separate names of yours.'));
+    }
+    $parsed = zapret2_list_parse($raw);
+    if (count($parsed['domains']) > ZAPRET2_LIST_MAX) {
+        return zapret2_list_fail(gettext('A list can hold at most 5000 names.'));
+    }
+    if (!zapret2_list_store_file($file, $parsed['lines'])) {
+        return zapret2_list_fail(gettext('Could not write the list.'));
+    }
+    zapret2_log('lists: saved ' . $id . '-user (' . count($parsed['domains']) . ' names)');
+    $skip = $parsed['skipped'] > 0
+        ? ' ' . sprintf(gettext('%d lines were not names and were dropped.'), $parsed['skipped'])
+        : '';
+    return zapret2_list_done(
+        sprintf(gettext('Saved %d of your names.'), count($parsed['domains'])) . $skip,
+        zapret2_list_reload(zapret2_list_needs_process_restart($file))
+    );
+}
+
+/**
+ * The main file and the -user file. Restart when either one enters or leaves
+ * the command line.
+ */
+function zapret2_list_attach_restart(string $id, string $file): bool
+{
+    return zapret2_list_needs_process_restart($file)
+        || zapret2_list_needs_process_restart(zapret2_list_user_file($id));
 }
 
 function zapret2_list_add(string $id, string $raw): array
 {
+    zapret2_list_import_keep();
     if (!isset(zapret2_list_catalog()[$id])) {
         return zapret2_list_fail(gettext('Unknown list.'));
     }
@@ -3942,7 +4227,10 @@ function zapret2_list_add(string $id, string $raw): array
     if ($incoming['domains'] === []) {
         return zapret2_list_fail(gettext('None of those lines are names.'));
     }
-    $current = zapret2_list_parse(zapret2_list_read($id));
+    $userFile = zapret2_list_user_file($id);
+    $file = $userFile !== '' ? $userFile : (string) zapret2_list_catalog()[$id]['file'];
+    $body = $userFile !== '' ? zapret2_list_read_file($userFile) : zapret2_list_read($id);
+    $current = zapret2_list_parse($body);
     $seen = array_fill_keys($current['domains'], true);
     $added = [];
     foreach ($incoming['domains'] as $domain) {
@@ -3956,85 +4244,96 @@ function zapret2_list_add(string $id, string $raw): array
         return zapret2_list_fail(gettext('A list can hold at most 5000 names.'));
     }
     if ($added === []) {
-        return ['ok' => true, 'message' => gettext('Those names are already in the list.')];
+        return [
+            'ok'      => true,
+            'message' => $userFile !== ''
+                ? gettext('Those names are already in your names.')
+                : gettext('Those names are already in the list.'),
+        ];
     }
     $lines = $current['lines'];
     foreach ($added as $domain) {
         $lines[] = $domain;
     }
-    if (!zapret2_list_store($id, $lines)) {
+    $stored = $userFile !== '' ? zapret2_list_store_file($userFile, $lines) : zapret2_list_store($id, $lines);
+    if (!$stored) {
         return zapret2_list_fail(gettext('Could not write the list.'));
     }
-    if ($id === 'exclude') {
-        $keep = zapret2_list_keep_read();
-        foreach ($added as $domain) {
-            if (!in_array($domain, $keep, true)) {
-                $keep[] = $domain;
-            }
-        }
-        zapret2_list_keep_write($keep);
-    }
-    zapret2_log('lists: added ' . count($added) . ' to ' . $id);
+    zapret2_log('lists: added ' . count($added) . ' to ' . ($userFile !== '' ? $id . '-user' : $id));
+    $message = $userFile !== ''
+        ? sprintf(gettext('Added %d names. They stay when this list is replaced.'), count($added))
+        : sprintf(gettext('Added %d names.'), count($added));
     return zapret2_list_done(
-        sprintf(gettext('Added %d names.'), count($added)),
-        zapret2_list_reload()
+        $message,
+        zapret2_list_reload(zapret2_list_needs_process_restart($file))
     );
 }
 
 function zapret2_list_remove(string $id, string $raw): array
 {
+    zapret2_list_import_keep();
     $token = zapret2_list_token($raw);
     if ($token === '' || !isset(zapret2_list_catalog()[$id])) {
         return zapret2_list_fail(gettext('That is not a name from the list.'));
     }
-    $current = zapret2_list_parse(zapret2_list_read($id));
-    if (!in_array($token, $current['domains'], true)) {
+    $userFile = zapret2_list_user_file($id);
+    $user = $userFile === ''
+        ? ['lines' => [], 'domains' => []]
+        : zapret2_list_parse(zapret2_list_read_file($userFile));
+    $main = zapret2_list_parse(zapret2_list_read($id));
+    $inUser = $userFile !== '' && in_array($token, $user['domains'], true);
+    $inMain = in_array($token, $main['domains'], true);
+    if (!$inUser && !$inMain) {
         return zapret2_list_fail(gettext('That name is not in the list.'));
     }
-    $lines = [];
-    foreach ($current['lines'] as $line) {
-        if ($line !== $token) {
-            $lines[] = $line;
-        }
-    }
-    if (!zapret2_list_store($id, $lines)) {
-        return zapret2_list_fail(gettext('Could not write the list.'));
-    }
-    if ($id === 'exclude') {
-        $left = array_values(array_filter(
-            $current['domains'],
-            static function (string $domain) use ($token): bool {
-                return $domain !== $token;
-            }
-        ));
-        $keep = [];
-        foreach (zapret2_list_keep_read() as $domain) {
-            if (in_array($domain, $left, true)) {
-                $keep[] = $domain;
+    $restart = false;
+    if ($inUser) {
+        $lines = [];
+        foreach ($user['lines'] as $line) {
+            if ($line !== $token) {
+                $lines[] = $line;
             }
         }
-        zapret2_list_keep_write($keep);
+        if (!zapret2_list_store_file($userFile, $lines)) {
+            return zapret2_list_fail(gettext('Could not write the list.'));
+        }
+        $restart = zapret2_list_needs_process_restart($userFile);
     }
-    zapret2_log('lists: removed ' . $token . ' from ' . $id);
+    if ($inMain) {
+        $lines = [];
+        foreach ($main['lines'] as $line) {
+            if ($line !== $token) {
+                $lines[] = $line;
+            }
+        }
+        if (!zapret2_list_store($id, $lines)) {
+            return zapret2_list_fail(gettext('Could not write the list.'));
+        }
+        $mainFile = (string) zapret2_list_catalog()[$id]['file'];
+        $restart = $restart || zapret2_list_needs_process_restart($mainFile);
+    }
+    zapret2_log('lists: removed ' . $token . ' from ' . $id . ($inUser ? '-user' : ''));
     return zapret2_list_done(
         sprintf(gettext('Removed %s.'), $token),
-        zapret2_list_reload()
+        zapret2_list_reload($restart)
     );
 }
 
 function zapret2_list_clear(string $id): array
 {
+    zapret2_list_import_keep();
     if (!isset(zapret2_list_catalog()[$id])) {
         return zapret2_list_fail(gettext('Unknown list.'));
     }
+    $file = (string) zapret2_list_catalog()[$id]['file'];
     if (!zapret2_list_store($id, [])) {
         return zapret2_list_fail(gettext('Could not write the list.'));
     }
-    if ($id === 'exclude') {
-        zapret2_list_keep_write([]);
-    }
     zapret2_log('lists: cleared ' . $id);
-    return zapret2_list_done(gettext('List cleared.'), zapret2_list_reload());
+    return zapret2_list_done(
+        gettext('List cleared.'),
+        zapret2_list_reload(zapret2_list_attach_restart($id, $file))
+    );
 }
 
 function zapret2_list_restore(string $id): array
@@ -4043,6 +4342,7 @@ function zapret2_list_restore(string $id): array
     if ($file === '') {
         return zapret2_list_fail(gettext('Unknown list.'));
     }
+    zapret2_list_import_keep();
     $stock = ZAPRET2_LIST_STOCK . '/' . $file;
     if (!is_file($stock)) {
         return zapret2_list_fail(gettext('The bundled copy of this list is not installed.'));
@@ -4051,11 +4351,11 @@ function zapret2_list_restore(string $id): array
     if (!zapret2_list_store($id, $parsed['lines'])) {
         return zapret2_list_fail(gettext('Could not write the list.'));
     }
-    if ($id === 'exclude') {
-        zapret2_list_keep_write([]);
-    }
     zapret2_log('lists: restored ' . $id);
-    return zapret2_list_done(gettext('Restored the bundled list.'), zapret2_list_reload());
+    return zapret2_list_done(
+        gettext('Restored the bundled list.'),
+        zapret2_list_reload(zapret2_list_attach_restart($id, $file))
+    );
 }
 
 function zapret2_list_url(string $raw): string
@@ -4162,6 +4462,7 @@ function zapret2_list_refresh_exclude(bool $force): array
         zapret2_log('lists: exclude update failed: ' . $fetched['message']);
         return ['ok' => false, 'skipped' => false, 'message' => $fetched['message']];
     }
+    zapret2_list_import_keep();
     $parsed = zapret2_list_parse($fetched['body']);
     if (count($parsed['domains']) < 30) {
         zapret2_log('lists: exclude update rejected, ' . count($parsed['domains']) . ' names');
@@ -4171,25 +4472,14 @@ function zapret2_list_refresh_exclude(bool $force): array
             'message' => gettext('The downloaded list has fewer than 30 names, so the current list was kept.'),
         ];
     }
-    $have = array_fill_keys($parsed['domains'], true);
-    $lines = $parsed['lines'];
-    $kept = 0;
-    foreach (zapret2_list_keep_read() as $domain) {
-        if (isset($have[$domain])) {
-            continue;
-        }
-        $lines[] = $domain;
-        $have[$domain] = true;
-        $kept++;
-    }
-    if (count($have) > ZAPRET2_LIST_MAX) {
+    if (count($parsed['domains']) > ZAPRET2_LIST_MAX) {
         return [
             'ok'      => false,
             'skipped' => false,
             'message' => gettext('A list can hold at most 5000 names.'),
         ];
     }
-    if (!zapret2_list_store('exclude', $lines)) {
+    if (!zapret2_list_store('exclude', $parsed['lines'])) {
         return ['ok' => false, 'skipped' => false, 'message' => gettext('Could not write the list.')];
     }
     $dir = dirname(ZAPRET2_LIST_STAMP);
@@ -4197,10 +4487,10 @@ function zapret2_list_refresh_exclude(bool $force): array
         mkdir($dir, 0755, true);
     }
     touch(ZAPRET2_LIST_STAMP);
-    zapret2_log('lists: exclude updated, ' . count($parsed['domains']) . ' downloaded, ' . $kept . ' kept');
+    zapret2_log('lists: exclude updated, ' . count($parsed['domains']) . ' downloaded');
     $done = zapret2_list_done(
-        sprintf(gettext('Exclusion list replaced: %1$d downloaded names, %2$d names kept.'), count($parsed['domains']), $kept),
-        zapret2_list_reload()
+        sprintf(gettext('Exclusion list replaced: %d downloaded names. Your names were left as they are.'), count($parsed['domains'])),
+        zapret2_list_reload(zapret2_list_attach_restart('exclude', 'list-exclude.txt'))
     );
     $done['skipped'] = false;
     return $done;
@@ -4500,9 +4790,15 @@ function zapret2_steer_refresh(): array
     $selected = zapret2_steer_selected($cfg);
     $names = [];
     foreach ($selected as $id) {
-        $parsed = zapret2_list_parse(zapret2_list_read($id));
-        foreach ($parsed['domains'] as $domain) {
-            $names[$domain] = true;
+        $chunks = [zapret2_list_read($id)];
+        $userFile = zapret2_list_user_file($id);
+        if ($userFile !== '') {
+            $chunks[] = zapret2_list_read_file($userFile);
+        }
+        foreach ($chunks as $chunk) {
+            foreach (zapret2_list_parse($chunk)['domains'] as $domain) {
+                $names[$domain] = true;
+            }
         }
     }
     $domainList = array_keys($names);
@@ -5626,7 +5922,14 @@ function zapret2_domain_diagnose(string $raw): array
 
     $cover = [];
     foreach (zapret2_list_catalog() as $id => $meta) {
-        $cover[$id] = zapret2_hostfile_cover(zapret2_list_path($id), $host);
+        $hit = zapret2_hostfile_cover(zapret2_list_path($id), $host);
+        if ($hit === '') {
+            $userFile = zapret2_list_user_file($id);
+            if ($userFile !== '') {
+                $hit = zapret2_hostfile_cover(ZAPRET2_LIST_DIR . '/' . $userFile, $host);
+            }
+        }
+        $cover[$id] = $hit;
     }
     $lookup = zapret2_domain_lookup($host);
     $localAddresses = array_values(array_filter($lookup['a'], 'zapret2_ipv4_is_local'));
@@ -5646,13 +5949,10 @@ function zapret2_domain_diagnose(string $raw): array
     $lines[] = $listed === []
         ? gettext('Not on Exclusions, My names, Google, Video CDN, or Discord.')
         : sprintf(gettext('Lists: %s.'), implode(', ', $listed));
-    if ($mode === 'orchestrator' && ($cover['google'] !== '' || $cover['discord'] !== '')) {
-        $lines[] = gettext('The Orchestrator ignores Google and Discord. Those lists are for Flowseal profiles.');
-    }
-    if ($mode === 'orchestrator' && $cover['user'] !== '') {
+    if ($mode === 'orchestrator' && $cover['user'] !== '' && zapret2_list_profile_effective('user') === 'rotate') {
         $lines[] = gettext('My names keeps this host on the rotating strategy, even when it is also on Exclusions or Video CDN.');
     }
-    if ($mode === 'orchestrator' && zapret2_list_count('list-googlevideo.txt') < 1) {
+    if ($mode === 'orchestrator' && zapret2_list_profile_effective('video') !== 'rotate' && zapret2_list_opt('--hostlist', 'list-googlevideo.txt') === []) {
         $lines[] = gettext('Video CDN list is empty, so the fixed strategy is not installed.');
     }
     if ($lookup['a'] === [] && $lookup['aaaa'] === []) {
@@ -5692,7 +5992,7 @@ function zapret2_domain_diagnose(string $raw): array
     } elseif ($lookup['a'] !== [] && count($localAddresses) === count($lookup['a'])) {
         $summary = gettext('Every address is local, loopback, or link-local. Those destinations are never diverted, so Zapret2 does not rewrite this name.');
         $level = 'danger';
-    } elseif ($mode === 'orchestrator' && $cover['exclude'] !== '') {
+    } elseif ($mode === 'orchestrator' && $cover['exclude'] !== '' && $cover['user'] === '') {
         $summary = sprintf(
             gettext('Zapret2 does not modify this name. Exclusions cover it (%s), and that profile matches before Video CDN and the rotating strategies.'),
             $cover['exclude']
@@ -5732,6 +6032,42 @@ function zapret2_domain_diagnose(string $raw): array
             $cover['video'],
             $videoText
         );
+        $level = 'info';
+    } elseif ($mode === 'orchestrator' && $cover['user'] !== '' && zapret2_list_profile_effective('user') !== 'rotate') {
+        $summary = sprintf(
+            gettext('My names covers this host (%1$s). TLS is pinned to %2$s and does not rotate.'),
+            $cover['user'],
+            zapret2_list_running_text('user')
+        );
+        $level = 'info';
+    } elseif ($mode === 'orchestrator' && $cover['user'] === '' && $cover['google'] !== '' && zapret2_list_profile_effective('google') !== 'rotate') {
+        $summary = sprintf(
+            gettext('Google covers this host (%1$s). TLS is pinned to %2$s and does not rotate.'),
+            $cover['google'],
+            zapret2_list_running_text('google')
+        );
+        $level = 'info';
+    } elseif ($mode === 'orchestrator' && $cover['user'] === '' && $cover['discord'] !== '' && zapret2_list_profile_effective('discord') !== 'rotate') {
+        $summary = sprintf(
+            gettext('Discord covers this host (%1$s). TLS is pinned to %2$s and does not rotate. Voice still uses the rotating UDP strategies.'),
+            $cover['discord'],
+            zapret2_list_running_text('discord')
+        );
+        $level = 'info';
+    } elseif (
+        $mode === 'orchestrator'
+        && $cover['user'] === '' && $cover['google'] === '' && $cover['video'] === '' && $cover['discord'] === ''
+        && zapret2_list_profile_effective('other') !== 'rotate'
+    ) {
+        $otherChoice = zapret2_list_profile_effective('other');
+        if ($otherChoice === 'pass') {
+            $summary = gettext('This name is not on a list. Zapret2 passes it through and does not learn a strategy. HTTP and QUIC are passed through too. Discord voice still rotates.');
+        } else {
+            $summary = sprintf(
+                gettext('This name is not on a list. TLS is pinned to %s and does not rotate. HTTP and QUIC are passed through. Discord voice still rotates.'),
+                zapret2_list_running_text('other')
+            );
+        }
         $level = 'info';
     } elseif ($mode === 'orchestrator') {
         $saved = [];

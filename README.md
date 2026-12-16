@@ -50,11 +50,11 @@ Local, loopback, and link-local destinations are never diverted (IPFW table 2).
 
 ### Lists
 
-Host lists that `dvtws2` reads, edited under **Lists**. An empty file matches every name, so a cleared list is not passed to the engine.
+Host lists that `dvtws2` reads, edited under **Lists**. An empty file matches every name, so a cleared list is not passed to the engine. Names added on that page are stored in `list-<name>-user.txt`. Downloading or restoring a list replaces only the main file, and `dvtws2` re-reads a list it already has open.
 
 | List | Role |
 |------|------|
-| Exclusions | Names Zapret does not touch. A name covers its subdomains. Can be replaced from a downloaded list (manual, daily, or weekly). Names you add are appended again after a download. |
+| Exclusions | Names Zapret does not touch. A name covers its subdomains. Can be replaced from a downloaded list (manual, daily, or weekly). Names you add stay in `list-exclude-user.txt`. |
 | My names | Take the YouTube strategy in Flowseal and preset profiles. Also included when a legacy profile is limited to YouTube or Discord. The Orchestrator learns these names by default, including when the same name is in Exclusions or Video CDN. The list page can pin a Flowseal strategy or window restore instead. |
 | Google | YouTube and Google names for the YouTube part of Flowseal and the preset. |
 | Video CDN | Window restore in the Orchestrator, before the rotating strategy: the SYN advertises a tiny window, then `wssize_fixer` puts the real window back so the download is not stuck slow. The list page can pin a Flowseal strategy or return the names to rotation. An empty list is not installed. |
