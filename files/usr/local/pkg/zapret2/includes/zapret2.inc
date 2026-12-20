@@ -3527,7 +3527,7 @@ function zapret2_tgproxy_sources_info(): array
 
 function zapret2_tgproxy_update_sources(): array
 {
-    set_time_limit(120);
+    set_time_limit(180);
     if (!is_file(ZAPRET2_TGPROXY_FETCH)) {
         return ['ok' => false, 'message' => 'Не найден скрипт обновления кода прокси.'];
     }
